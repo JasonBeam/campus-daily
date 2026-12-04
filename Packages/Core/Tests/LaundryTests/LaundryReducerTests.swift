@@ -101,6 +101,30 @@ final class LaundryReducerTests: XCTestCase {
         XCTAssertEqual(reduce(found, .orderRead(L.order("20"), at: t0)).0.phase, .active)
     }
 
+    func testReconcileFinishesTerminalOrderEvenAfterItsCreateWindow() {
+        let found = reduce(reduce(creating, .createFailed(.timedOut)).0, .activeOrderFound(L.orderID)).0
+        let oldTime = "2026-10-30T11:50:00+08:00"
+        for status in ["50", "51", "53"] {
+            let (s, fx) = reduce(found, .orderRead(L.order(status, createdAt: oldTime), at: t0))
+            XCTAssertEqual(s.phase, .none, status)
+            XCTAssertEqual(s.lastOutcome?.status.code, status)
+            XCTAssertTrue(s.canCreate, status)
+            XCTAssertEqual(fx, [], status)
+        }
+        let failedStart = reduce(found, .orderRead(L.order("52", createdAt: oldTime), at: t0)).0
+        XCTAssertEqual(failedStart.phase, .attention)
+        XCTAssertEqual(failedStart.orderID, L.orderID)
+    }
+
+    func testReconcileDoesNotFinishAnotherMachinesTerminalOrder() {
+        let found = reduce(reduce(creating, .createFailed(.timedOut)).0, .activeOrderFound(L.orderID)).0
+        let order = L.order("50", device: "other", createdAt: "2026-10-30T11:50:00+08:00")
+        let (s, fx) = reduce(found, .orderRead(order, at: t0))
+        XCTAssertEqual(s.phase, .reconcile)
+        XCTAssertEqual(s.notice, .orderMismatch)
+        XCTAssertEqual(fx, [])
+    }
+
     func testReconcileRejectsForeignOrStaleOrder() {
         let found = reduce(reduce(creating, .createFailed(.timedOut)).0, .activeOrderFound(L.orderID)).0
         for o in [L.order("10", device: "other"), L.order("10", program: 2), L.order("10", id: "OTHER1"),

@@ -395,8 +395,21 @@ public enum LaundryReducer {
             return (s, [])
 
         case (.reconcile, .orderRead(let order, let at)):
-            guard let candidate = state.candidateOrderID, order.id == candidate, belongs(order, state),
-                  adoptable(order, state) else {
+            guard let candidate = state.candidateOrderID, order.id == candidate, belongs(order, state) else {
+                s.candidateOrderID = nil
+                s.notice = .orderMismatch
+                return (s, [])
+            }
+            // A completed, timed-out or cancelled order needs no create-time match: it cannot
+            // become an unpaid reservation again. Leaving it in reconcile blocks every new order
+            // after relaunches, sign-ins and further scans. 52 still asks for a manual check.
+            if order.status.isTerminal {
+                s.orderID = candidate
+                s.candidateOrderID = nil
+                s.phase = .created
+                return apply(order, at: at, to: s)
+            }
+            guard adoptable(order, state) else {
                 s.candidateOrderID = nil
                 s.notice = .orderMismatch
                 return (s, [])

@@ -320,6 +320,23 @@ final class LaundryEngineTests: XCTestCase {
         XCTAssertEqual(api.count("create"), 0)
     }
 
+    func testRelaunchFinishesAnOldOrderReportedByTheWasher() async throws {
+        let creating = LaundryReducer.reduce(.empty, .confirm(L.draft, at: L.t0)).0
+        try vault.saveCheckout(creating)
+        let e = try engine()
+        api.scans = [.ok(WasherScan(deviceID: L.device, moduleType: 7, status: 0, createOrderEnabled: true, activeOrderID: L.orderID))]
+        api.orders = [.ok(L.order("53", createdAt: "2026-10-30T11:50:00+08:00"))]
+        let s = try await e.refresh()
+        XCTAssertEqual(s.phase, .none)
+        XCTAssertEqual(s.lastOutcome?.status.code, "53")
+        XCTAssertTrue(s.canCreate)
+        XCTAssertEqual(try vault.checkout()?.phase, LaundryPhase.none)
+        XCTAssertNil(try vault.checkout()?.orderID)
+        XCTAssertEqual(api.calls, ["scan", "order"])
+        XCTAssertEqual(api.count("create"), 0)
+        XCTAssertEqual(api.count("cancel"), 0)
+    }
+
     func testManualClearRefusedUntilALookupFindsNothing() async throws {
         let creating = LaundryReducer.reduce(.empty, .confirm(L.draft, at: L.t0)).0
         try vault.saveCheckout(creating)
