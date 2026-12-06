@@ -172,6 +172,28 @@ final class LaundryReducerTests: XCTestCase {
         XCTAssertEqual(reduce(nothing, .resolveManually).0.phase, .none)
     }
 
+    func testMalformedOpenOrderReadFallsBackToWasherLookup() {
+        var active = created(L.order("20"))
+        XCTAssertEqual(active.phase, .active)
+        let malformed = ServiceError.malformed(.ujing, "data")
+        let (reconciling, fx) = reduce(active, .orderReadFailed(malformed))
+        XCTAssertEqual(reconciling.phase, .reconcile)
+        XCTAssertEqual(reconciling.notice, .readFailed(malformed))
+        XCTAssertEqual(fx, [.findActiveOrder(qrCode: L.qr, deviceID: L.device)])
+        XCTAssertFalse(reconciling.canResolveManually, "the machine lookup has not run yet")
+
+        let (nothing, none) = reduce(reconciling, .activeOrderFound(nil))
+        XCTAssertEqual(none, [])
+        XCTAssertEqual(nothing.notice, .orderNotFound)
+        XCTAssertTrue(nothing.canResolveManually)
+        XCTAssertEqual(nothing.phase, .reconcile, "the user still confirms the clear")
+
+        active.notice = nil
+        let offline = reduce(active, .orderReadFailed(.offline))
+        XCTAssertEqual(offline.0.phase, .active, "a transient network error keeps the order")
+        XCTAssertEqual(offline.1, [])
+    }
+
     /// U净's `createAt` has only been seen in ISO 8601; a plain Beijing time must not make
     /// reconcile reject our own order.
     func testCreateTimeFormats() {

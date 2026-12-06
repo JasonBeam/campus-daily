@@ -435,6 +435,15 @@ public enum LaundryReducer {
         case (.created, .orderReadFailed(let e)), (.active, .orderReadFailed(let e)):
             s.notice = notice(for: e, read: true)
             if e.isSessionExpired { s.startPollAttempt = nil; return (s, []) }
+            // A response we cannot decode can leave an otherwise-open order stuck forever: every
+            // relaunch and refresh asks for the same unreadable detail again. Reconcile against the
+            // machine instead. A real active order is adopted or stalls on manual review; only a
+            // fresh scan that reports no order enables the user's explicit local clear.
+            if case .malformed = e {
+                s.phase = .reconcile
+                s.startPollAttempt = nil
+                return (s, findActive(s))
+            }
             return continueStartPoll(s, [])
 
         case (.verifying, .orderReadFailed(let e)), (.cancelling, .orderReadFailed(let e)):
