@@ -337,6 +337,31 @@ final class LaundryEngineTests: XCTestCase {
         XCTAssertEqual(api.count("cancel"), 0)
     }
 
+    func testMalformedActiveOrderFallsBackToASafeRefresh() async throws {
+        var active = LaundryReducer.reduce(.empty, .confirm(L.draft, at: L.t0)).0
+        active = LaundryReducer.reduce(active, .created(orderID: L.orderID)).0
+        active = LaundryReducer.reduce(active, .orderRead(L.order("20"), at: L.t0)).0
+        XCTAssertEqual(active.phase, .active)
+        try vault.saveCheckout(active)
+        let e = try engine()
+
+        api.orders = [.fail(.malformed(.ujing, "data"))]
+        api.scans = [.ok(WasherScan(deviceID: L.device, moduleType: 7, status: 0,
+                                    createOrderEnabled: true, activeOrderID: nil))]
+        let refreshed = try await e.refresh()
+        XCTAssertEqual(api.calls, ["order", "scan"])
+        XCTAssertEqual(refreshed.phase, .reconcile)
+        XCTAssertEqual(refreshed.notice, .orderNotFound)
+        XCTAssertTrue(refreshed.canResolveManually)
+        XCTAssertEqual(try vault.checkout()?.phase, .reconcile)
+
+        let cleared = try await e.resolveManually()
+        XCTAssertEqual(cleared.phase, .none)
+        XCTAssertNil(try vault.checkout())
+        XCTAssertEqual(api.count("create"), 0)
+        XCTAssertEqual(api.count("cancel"), 0)
+    }
+
     func testManualClearRefusedUntilALookupFindsNothing() async throws {
         let creating = LaundryReducer.reduce(.empty, .confirm(L.draft, at: L.t0)).0
         try vault.saveCheckout(creating)
