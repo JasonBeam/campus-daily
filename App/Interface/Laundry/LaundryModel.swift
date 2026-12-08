@@ -480,7 +480,7 @@ enum LaundryLoginRefusal: Error { case otherAccount }
         await perform(progress:nil) { try await engine.acknowledge() }
     }
 
-    /// Reconcile found nothing and the user checked U净.
+    /// The user checked U净 after the machine lookup found nothing or was unreadable.
     func resolveManually() async {
         guard let engine, checkout?.canResolveManually == true else {
             // The last lookup no longer says there is no order: say so instead of doing nothing.
@@ -548,6 +548,7 @@ enum LaundryLoginRefusal: Error { case otherAccount }
         case .priceChanged?: return "U净 的订单价格比你确认的高，没去付款。取消这笔再重新下单。"
         case .orderMismatch?: return "U净 回的订单对不上，先去 U净 App 里看看。"
         case .orderNotFound?: return "没找到这台机器上的订单。去 U净 App 里看看，确认没有再清除。"
+        case .lookupMalformed?: return "无法核对机器订单。请先到 U净 App 核实订单状态。"
         case .noPayChannel?: return "这笔订单没有可用的支付宝付款方式。"
         case .launchRefused?: return "U净 给的付款链接不对，没有打开。"
         case .launchFailed?: return "支付宝没打开。订单还留着，等一下再去付。"

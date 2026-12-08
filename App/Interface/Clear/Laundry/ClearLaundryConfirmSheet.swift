@@ -69,7 +69,7 @@ extension ClearLaundryConfirmSheet {
     /// Clearing a record whose order U净 never showed: only after the user looked in the U净 app.
     static func resolve(order: String?, confirm: @escaping () -> Void) -> Self {
         Self(title:"清除这笔待核对的订单？", order:order,
-             message:"先去 U净 App 的订单里看看。没有这笔订单再清除；有的话，在 U净 App 里处理。",
-             button:"没有订单，清除", buttonID:"confirmResolveLaundryOrder", confirm:confirm)
+             message:"先去 U净 App 核对订单，确认已结束、取消或不存在，再清除本机记录。清除不会取消或结束 U净 的订单。",
+             button:"已核对，清除本机记录", buttonID:"confirmResolveLaundryOrder", confirm:confirm)
     }
 }

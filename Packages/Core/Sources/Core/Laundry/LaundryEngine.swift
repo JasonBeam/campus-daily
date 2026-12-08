@@ -156,7 +156,7 @@ public actor LaundryEngine {
         return try await run(.acknowledge)
     }
 
-    /// Reconcile found nothing and the user checked the U净 app: clear the record.
+    /// After a lookup found nothing or was unreadable, the user checked U净: clear locally.
     @discardableResult
     public func resolveManually() async throws -> LaundryCheckout {
         try guardIdle()
