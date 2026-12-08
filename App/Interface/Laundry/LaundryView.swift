@@ -715,10 +715,10 @@ private struct LaundryResolveSheet: View {
         LaundrySheetBody(height:300) {
             Text("清除这笔待核对的订单？").scaledFont(24, .bold, relativeTo:.title2).foregroundStyle(Theme.ink)
                 .fixedSize(horizontal:false, vertical:true)
-            Text("先去 U净 App 的订单里看看。没有这笔订单再清除；有的话，在 U净 App 里处理。")
+            Text("先去 U净 App 核对订单，确认已结束、取消或不存在，再清除本机记录。清除不会取消或结束 U净 的订单。")
                 .scaledFont(15, relativeTo:.subheadline).foregroundStyle(Theme.ink2).lineSpacing(4)
                 .fixedSize(horizontal:false, vertical:true).padding(.top,14)
-            Button { submitted = true; confirm() } label: { DockPillLabel(title:"没有订单，清除", style:.destructive) }
+            Button { submitted = true; confirm() } label: { DockPillLabel(title:"已核对，清除本机记录", style:.destructive) }
                 .buttonStyle(PressScaleStyle()).disabled(submitted)
                 .padding(.top,24)
                 .accessibilityIdentifier("confirmResolveLaundryOrder")

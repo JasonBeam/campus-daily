@@ -82,6 +82,8 @@ public enum LaundryNotice: Sendable, Codable, Equatable {
     case orderMismatch
     /// Reconcile found no unfinished order on this machine.
     case orderNotFound
+    /// The machine lookup response could not be interpreted.
+    case lookupMalformed
     /// No usable Alipay channel for this order.
     case noPayChannel
     /// The payment reply failed the launch check: nothing opened.
@@ -222,10 +224,13 @@ public struct LaundryCheckout: Sendable, Equatable, Codable {
     /// Cancel only an unpaid 10/17 order.
     public var canCancel: Bool { phase == .created && order?.isUnpaid == true }
 
-    /// `reconcile` can be cleared by the user after checking the U净 app, only once the last
-    /// lookup found no order on the machine. The notice isn't stored, so after a relaunch a
-    /// fresh lookup comes first.
-    public var canResolveManually: Bool { phase == .reconcile && notice == .orderNotFound }
+    /// A fresh lookup must either find nothing or fail with an unreadable response. The user
+    /// must independently check U净 before clearing the local record.
+    public var canResolveManually: Bool {
+        guard phase == .reconcile else { return false }
+        if notice == .orderNotFound { return true }
+        return notice == .lookupMalformed
+    }
 
     /// Whether signing in to U净 as `id` may replace the stored login (`stored`, the account id
     /// saved on this phone). With an order open only the account that placed it may sign in again
@@ -390,7 +395,12 @@ public enum LaundryReducer {
             s.candidateOrderID = id
             return (s, [.readOrder(id: id, after: 0)])
 
-        case (.reconcile, .activeOrderLookupFailed(let e)), (.reconcile, .orderReadFailed(let e)):
+        case (.reconcile, .activeOrderLookupFailed(let e)):
+            if case .malformed = e { s.notice = .lookupMalformed }
+            else { s.notice = notice(for: e, read: true) }
+            return (s, [])
+
+        case (.reconcile, .orderReadFailed(let e)):
             s.notice = notice(for: e, read: true)
             return (s, [])
 

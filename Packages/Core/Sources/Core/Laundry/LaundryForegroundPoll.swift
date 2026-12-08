@@ -57,7 +57,7 @@ public struct LaundryForegroundPoll: Sendable, Equatable {
         /// From the notice the read left on the record.
         public init(notice: LaundryNotice?) {
             switch notice {
-            case .readFailed?, .refused?, .sessionExpired?, .orderMismatch?: self = .failed
+            case .readFailed?, .refused?, .sessionExpired?, .orderMismatch?, .lookupMalformed?: self = .failed
             default: self = .read
             }
         }

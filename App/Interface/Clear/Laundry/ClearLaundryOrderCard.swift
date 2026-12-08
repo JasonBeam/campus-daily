@@ -75,8 +75,7 @@ struct ClearLaundryOrderCard: View {
                 textButton("取消订单", symbol:"xmark.circle", role:.destructive, action:cancel)
                     .accessibilityIdentifier("cancelLaundryOrder")
             }
-            // The create's result is unknown and the check found nothing: once the user has
-            // looked in the U净 app, the record can be cleared (it otherwise blocks laundry for good).
+            // After an empty or unreadable lookup, ask the user to check U净 before clearing locally.
             if phase == .check(failedStart:false) || phase == .check(failedStart:true), facts.record?.canResolveManually == true {
                 textButton("清除待核对的订单", symbol:"xmark.circle", role:.destructive, action:resolve)
                     .accessibilityIdentifier("resolveLaundryOrder")

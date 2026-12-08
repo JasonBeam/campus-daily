@@ -194,6 +194,22 @@ final class LaundryReducerTests: XCTestCase {
         XCTAssertEqual(offline.1, [])
     }
 
+    func testMalformedRecoveryAllowsOnlyExplicitLocalClear() {
+        let reconciling = reduce(created(L.order("20")), .orderReadFailed(.malformed(.ujing, "data"))).0
+        let failed = reduce(reconciling, .activeOrderLookupFailed(.malformed(.ujing, "data.result"))).0
+        XCTAssertEqual(failed.phase, .reconcile)
+        XCTAssertTrue(failed.canResolveManually)
+        let (cleared, effects) = reduce(failed, .resolveManually)
+        XCTAssertEqual(cleared.phase, .none)
+        XCTAssertTrue(effects.isEmpty)
+        let offline = reduce(reconciling, .activeOrderLookupFailed(.offline)).0
+        XCTAssertFalse(offline.canResolveManually)
+        let found = reduce(reconciling, .activeOrderFound(L.orderID)).0
+        XCTAssertFalse(found.canResolveManually)
+        let unreadableDetail = reduce(found, .orderReadFailed(.malformed(.ujing, "data"))).0
+        XCTAssertFalse(unreadableDetail.canResolveManually, "an order was found on the machine")
+    }
+
     /// U净's `createAt` has only been seen in ISO 8601; a plain Beijing time must not make
     /// reconcile reject our own order.
     func testCreateTimeFormats() {

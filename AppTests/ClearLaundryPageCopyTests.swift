@@ -87,6 +87,10 @@ final class ClearLaundryPageCopyTests: XCTestCase {
         XCTAssertEqual(ClearLaundryCopy.orderLabel(LaundryDemo.make(.unpaid, now:now).facts), "已预约 · 待付款")
         XCTAssertEqual(ClearLaundryCopy.orderLabel(LaundryDemo.make(.run, now:now).facts), "洗衣中")
         XCTAssertEqual(ClearLaundryCopy.orderLabel(LaundryDemo.make(.check, now:now).facts), "正在核对预约结果")
+        var stale = LaundryDemo.make(.run, now:now).facts
+        stale.record?.phase = .reconcile
+        XCTAssertEqual(ClearLaundryCopy.orderLabel(stale), "订单待核对")
+        XCTAssertEqual(ClearLaundryCopy.deviceState(stale, now:now), "核对中")
     }
 
     func testDeviceState() {

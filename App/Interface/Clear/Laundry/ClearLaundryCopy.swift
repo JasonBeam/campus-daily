@@ -59,6 +59,7 @@ enum ClearLaundryCopy {
     /// when the read is not fresh).
     static func deviceState(_ facts: LaundryFacts, now: Date = Date()) -> String {
         if let record = facts.record, record.inFlight {
+            if record.phase == .reconcile { return "核对中" }
             if let order = record.order, washing.contains(order.status.code) { return "洗衣中" }
             if record.order?.paid == true { return "待启动" }
             switch record.phase {
@@ -77,7 +78,8 @@ enum ClearLaundryCopy {
 
     /// The order card's headline: U净's status of the order.
     static func orderLabel(_ facts: LaundryFacts) -> String {
-        facts.record?.order?.status.label ?? orderPending
+        if facts.record?.phase == .reconcile { return "订单待核对" }
+        return facts.record?.order?.status.label ?? orderPending
     }
 
     /// The last order once it is over: its status, and whether it was paid.
