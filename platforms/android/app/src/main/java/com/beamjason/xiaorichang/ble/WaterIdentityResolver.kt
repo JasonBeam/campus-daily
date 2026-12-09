@@ -41,11 +41,19 @@ internal suspend fun resolveWaterIdentity(
         finally {if(!keepConnected)disconnect()}
     }
     preferredAddress?.takeIf{it.isNotBlank()}?.let{attempt(it)?.let{return it}}
-    val candidates=scan().distinct()
+    var candidates=scan().distinct()
     if(candidates.isEmpty())error("未发现水控，请靠近设备并确认蓝牙已开启")
     for(address in candidates.take(16))attempt(address)?.let{return it}
     currentCoroutineContext().ensureActive()
     if(candidates.size>16)error("附近同名设备较多，请更靠近自己的水控后重试")
-    if(wrongIdentity)error("附近水控与宿舍编号不匹配，请核对宿舍并靠近设备")
+    if(wrongIdentity) {
+        // A busy dorm has other valid controllers. One fresh scan can find our controller whose
+        // advertisement missed the first window; already tried addresses are not probed again.
+        candidates=scan().distinct()
+        for(address in candidates.take(16))attempt(address)?.let{return it}
+        currentCoroutineContext().ensureActive()
+        if(candidates.size>16)error("附近同名设备较多，请更靠近自己的水控后重试")
+        error("未读到本宿舍水控编号；附近设备编号不匹配，请靠近本宿舍水控后重试")
+    }
     error("暂时无法读取水控编号，请靠近设备后重试")
 }

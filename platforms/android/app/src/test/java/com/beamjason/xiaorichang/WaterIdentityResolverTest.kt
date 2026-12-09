@@ -10,11 +10,19 @@ import org.junit.Test
 class WaterIdentityResolverTest {
     private fun frame(id:String)=byteArrayOf(0x55)+id.chunked(2).map{it.toInt(16).toByte()}.toByteArray()+ByteArray(15)
     @Test fun multipleSameNameDevicesAreMatchedByHardwareIdNotSignalOrder()=runTest {
-        val calls=mutableListOf<String>();var disconnected=0
-        val result=resolveWaterIdentity("AABBCCDD",null,{listOf("strong-other","own","weak-other")},
+        val calls=mutableListOf<String>();var disconnected=0;var scans=0
+        val result=resolveWaterIdentity("AABBCCDD",null,{scans++;listOf("strong-other","own","weak-other")},
             {calls+=it;frame(if(it=="own")"AABBCCDD" else "01020304")},{disconnected++})
         assertEquals("own",result.address);assertEquals(listOf("strong-other","own"),calls)
-        assertEquals(1,disconnected)
+        assertEquals(1,disconnected);assertEquals(1,scans)
+    }
+    @Test fun aControllerMissingFromTheFirstScanIsFoundInOneFreshScan()=runTest {
+        val calls=mutableListOf<String>();var scans=0;var disconnected=0
+        val result=resolveWaterIdentity("AABBCCDD",null,{
+            scans++;if(scans==1)listOf("other") else listOf("other","own")
+        },{calls+=it;frame(if(it=="own")"AABBCCDD" else "01020304")},{disconnected++})
+        assertEquals("own",result.address);assertEquals(listOf("other","own"),calls)
+        assertEquals(2,scans);assertEquals(1,disconnected)
     }
     @Test fun staleSavedAddressFallsBackToFreshScanAndIsNotTriedTwice()=runTest {
         val calls=mutableListOf<String>();var scans=0;var disconnected=0
@@ -29,11 +37,11 @@ class WaterIdentityResolverTest {
         assertEquals("known",result.address)
     }
     @Test fun noMatchingIdentityNeverReturnsADevice()=runTest {
-        var disconnected=0
-        val result=runCatching {resolveWaterIdentity("AABBCCDD",null,{listOf("other","broken")},
+        var disconnected=0;var scans=0
+        val result=runCatching {resolveWaterIdentity("AABBCCDD",null,{scans++;listOf("other","broken")},
             {if(it=="other")frame("01020304") else byteArrayOf(0x55)},{disconnected++})}
         assertTrue(result.isFailure);assertTrue(result.exceptionOrNull()?.message?.contains("不匹配")==true)
-        assertEquals(2,disconnected)
+        assertEquals(2,disconnected);assertEquals(2,scans)
     }
     @Test fun cancellationClosesProbeAndDoesNotScanFurther()=runTest {
         var disconnected=0;var count=0
