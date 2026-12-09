@@ -29,6 +29,7 @@ struct StartShowerIntent: AppIntent {
         // Throws `ShowerActionFailure`: the system shows its real reason.
         // The first start is the app's: Siri never explains nor asks for Bluetooth.
         let clear = ThemePreference(storage: ThemePreference.sharedStorage()).theme == .clear
+        _ = CampusModel.shared
         switch try await ShowerModel.shared.startFromShortcut(clear: clear) {
         case .startUnconfirmed: return .result(dialog: "\(ShowerActionOutcome.startUnconfirmedText)")
         default: return .result(dialog: "\(ShowerActionOutcome.startedText)")

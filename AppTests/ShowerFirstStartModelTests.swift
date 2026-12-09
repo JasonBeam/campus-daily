@@ -37,6 +37,7 @@ final class ShowerFirstStartModelTests: XCTestCase {
                                       applicationSupport:try Fixture.supportWithProfile(), sharedDidChange:{})
         let model = ShowerModel(services:services, reminders:.sample(defaults:services.defaults), activities:nil,
                                 gate:LiveShowerGate(), bluetoothAccess:access)
+        model.noteBalance(ShowerBalance(amount:Money(fen:1250), readAt:Date()))
         await model.reloadProfile()
         await waitUntil { model.gateRecord != .notLoaded && model.engine != nil }
         return model
@@ -325,6 +326,7 @@ final class ShowerFirstStartModelTests: XCTestCase {
                                       applicationSupport:try Fixture.supportWithProfile(), sharedDidChange:{})
         let model = ShowerModel(services:services, reminders:.sample(defaults:services.defaults), activities:nil,
                                 gate:LiveShowerGate(), bluetoothAccess:access)
+        model.noteBalance(ShowerBalance(amount:Money(fen:1250), readAt:Date()))
         await model.reloadProfile()
         await waitUntil { model.gateRecord != .notLoaded && model.engine != nil }
         return model

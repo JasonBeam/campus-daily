@@ -132,6 +132,9 @@ enum ShowerProfileFiles {
     /// The campus card's balance a start goes by, pushed by `CampusModel` (`noteBalance`); nil
     /// when it can't be trusted.
     @Published private(set) var balance: ShowerBalance?
+    /// A start reads the card again before Bluetooth. Tests without a reader use their injected
+    /// balance, which still has to pass the same freshness gate.
+    var balanceReader: (@MainActor () async -> ShowerBalance?)?
     /// Debt is allowed on this phone: a balance below zero doesn't refuse a start.
     @Published private(set) var allowsDebt: Bool
     /// Login attempts that may change who is signed in (`holdForLogin`): no new start meanwhile.
@@ -162,10 +165,11 @@ enum ShowerProfileFiles {
     private var reminderStart: Date?
 
     init(services: CampusServices, reminders: Reminders, activities: ShowerActivityController?, gate: LiveShowerGate? = nil,
-         bluetoothAccess: BluetoothAccess? = nil) {
+         bluetoothAccess: BluetoothAccess? = nil, balanceReader: (@MainActor () async -> ShowerBalance?)? = nil) {
         self.services = services
         allowsDebt = ShowerStartOverrideStore(store:services.secureStore).isOn
         self.bluetoothAccess = bluetoothAccess ?? BluetoothAccessFor.transport(services.showerTransport)
+        self.balanceReader = balanceReader
         self.reminders = reminders
         self.activities = activities
         self.gate = gate
@@ -210,7 +214,7 @@ enum ShowerProfileFiles {
 
     // MARK: Balance
 
-    /// The balance the gate goes by (nil: unknown, a start goes). Turning it below zero takes
+    /// The balance the gate goes by. Turning it to a non-positive value takes
     /// back a start whose authorize request hasn't left, in the same step.
     func noteBalance(_ value: ShowerBalance?) {
         let before = balanceBlocks
@@ -248,7 +252,7 @@ enum ShowerProfileFiles {
     }
 
     /// A start is refused for the balance (`ShowerBalanceGate.blocks`).
-    var balanceBlocks: Bool { ShowerBalanceGate.blocks(balance, allowsDebt:allowsDebt) }
+    var balanceBlocks: Bool { ShowerBalanceGate.blocksButton(balance, allowsDebt:allowsDebt) }
 
     /// Why 开始下一次洗澡 is greyed out on the stopped page: the balance, when nothing else holds it.
     var nextBlock: ShowerStartBlock? { balanceBlocks && nextReady ? .balanceNegative : nil }
@@ -629,6 +633,7 @@ enum ShowerProfileFiles {
             liveStepEnded()
         }
         do {
+            if start, let intent { try await checkBalanceForStart(intent) }
             let permit = intent?.permit ?? ShowerStartPermit()
             let result = next ? try await engine.startOrNext(binding, permit:permit)
                 : start ? try await engine.start(binding, permit:permit) : try await engine.finish(binding)
@@ -653,6 +658,25 @@ enum ShowerProfileFiles {
             storageBlocked = await engine.storageBlocked
             // A start the engine turned down says what waits, from the record it holds now.
             throw ShowerActionFailure.thrown(error, failure:await engine.state.failure, other:AppErrorText.text)
+        }
+    }
+
+    /// The last local step before the engine can connect and authorize. An online reader that
+    /// returns nil is a failed read, never permission to fall back to an older cached balance.
+    private func checkBalanceForStart(_ intent: ShowerStartIntent) async throws {
+        guard !allowsDebt else { return }
+        let read = balanceReader != nil ? await balanceReader?() : balance
+        if balanceReader != nil { noteBalance(read) }
+        if let read, read.amount <= .zero {
+            let text = ShowerStartBlock.balanceNegative.text(clear:false, balance:read.amount) ?? "校园卡余额不足，请充值后再开始洗澡。"
+            message = text
+            throw ShowerActionFailure(text)
+        }
+        guard stillHolds(intent) else { throw ShowerActionFailure(.withdrawn) }
+        guard !ShowerBalanceGate.blocks(read, allowsDebt:false) else {
+            let text = "暂时没读到最新的校园卡余额，检查网络或重新登录后再开始洗澡。"
+            message = text
+            throw ShowerActionFailure(text)
         }
     }
 
@@ -769,6 +793,7 @@ enum ShowerProfileFiles {
         busy = true; message = nil
         defer { busy = false; liveStepEnded() }
         do {
+            try await checkBalanceForStart(intent)
             let result = try await engine.startNext(binding, permit:intent.permit)
             apply(result)
             refreshRetained()

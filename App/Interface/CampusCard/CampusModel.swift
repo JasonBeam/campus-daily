@@ -119,6 +119,20 @@ struct PowerChoice: Identifiable, Equatable {
         signOuts = SchoolSignOut(session:stack.session, refresher:stack.refresher,
                                  cardHistoryCache:cardHistoryCache, debugLog:services.debugLog)
         reload()
+        hotWater()?.balanceReader = { [weak self] in
+            guard let self else { return nil }
+            return await self.readShowerBalance()
+        }
+    }
+
+    /// A start waits only for the card read, not the home's records and electricity requests.
+    private func readShowerBalance() async -> ShowerBalance? {
+        let started = signOutGeneration
+        let person = personChanges
+        guard configured, let read = await session.showerBalance(),
+              started == signOutGeneration, person == personChanges,
+              read.counts(forPerson:await session.personStamp(), signedIn:configured) else { return nil }
+        return ShowerBalance(amount:read.amount, readAt:read.readAt)
     }
 
     /// Sweeps orphan campus card history cache directories once unlocked (launch, foreground).

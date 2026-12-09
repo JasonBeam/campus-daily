@@ -33,7 +33,7 @@ public enum ShowerStartBlock: Sendable, Equatable, CaseIterable {
     /// The app is still loading what a start needs: no reason, a spinner on the button after
     /// `spinnerDelay`.
     case launching
-    /// The campus card's balance is below zero and debt isn't allowed on this phone.
+    /// The campus card has no positive balance and debt isn't allowed on this phone.
     case balanceNegative
 
     /// What the model knows when the button is drawn.
@@ -168,10 +168,13 @@ public enum ShowerStartBlock: Sendable, Equatable, CaseIterable {
         return text(clear:clear)
     }
 
-    /// `.balanceNegative`'s line for a balance below zero: what the card owes, 「¥0.50」 as home
-    /// writes the card's number (清爽 gives the balance itself, 「-¥0.50」).
+    /// `.balanceNegative`'s line: zero says there is nothing left; a debt shows what the card
+    /// owes (清爽 gives the balance itself, 「-¥0.50」).
     public static func balanceLine(_ balance: Money, clear: Bool) -> String {
         let owed = "¥" + balance.magnitudeYuanText
+        if balance == .zero {
+            return clear ? "校园卡余额 ¥0.00；请充值后再开始洗澡" : "校园卡没余额了，充上再来洗。"
+        }
         return clear ? "校园卡余额 -\(owed)；请充值后再开始洗澡" : "校园卡欠了 \(owed)，充上再来洗。"
     }
 

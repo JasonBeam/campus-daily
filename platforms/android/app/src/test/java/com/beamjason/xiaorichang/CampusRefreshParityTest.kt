@@ -8,6 +8,10 @@ import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import org.json.JSONArray
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class CampusRefreshParityTest {
     private val config=CampusConfig("fixture-user","fixture-token","fixture-school","fixture-card",buildingId="fixture-building")
@@ -34,5 +38,34 @@ class CampusRefreshParityTest {
         }
         assertEquals("12.34",api.balance(config))
         assertEquals(2,paths.size)
+    }
+    @Test fun showerBalanceChecksSessionAndBalanceTogetherWithoutHomeRefresh()=runBlocking {
+        val paths=Collections.synchronizedList(mutableListOf<String>())
+        val bothStarted=CountDownLatch(2)
+        val api=CampusClient{path,body->
+            paths+=path;bothStarted.countDown()
+            assertTrue("session and balance reads start together",bothStarted.await(2,TimeUnit.SECONDS))
+            when {
+                path.endsWith("getSysBindCustInfo") -> JSONArray().put(JSONObject()
+                    .put("custid",config.custid).put("syscustid",config.syscustid))
+                path.endsWith("getUserBalance") -> "12.34"
+                else -> fail("unexpected home refresh request: $path")
+            }
+        }
+        assertEquals("12.34",api.showerBalance(config))
+        assertEquals(2,paths.size)
+        assertFalse(paths.any { it.endsWith("loginBySysId") || it.endsWith("getRecordList") })
+    }
+    @Test fun showerBalanceDoesNotAcceptAnotherSingleCard()=runBlocking {
+        val api=CampusClient{path,_->
+            when {
+                path.endsWith("getSysBindCustInfo") -> JSONArray().put(JSONObject()
+                    .put("custid","another-card").put("syscustid",config.syscustid))
+                path.endsWith("getUserBalance") -> "12.34"
+                else -> fail("unexpected home refresh request: $path")
+            }
+        }
+        val failure=runCatching { api.showerBalance(config) }.exceptionOrNull()
+        assertEquals("校园卡已变化，请重新登录并核对后再开始洗澡",failure?.message)
     }
 }
