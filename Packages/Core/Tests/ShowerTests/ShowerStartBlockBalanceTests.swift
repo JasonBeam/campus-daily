@@ -72,6 +72,8 @@ final class ShowerStartBlockBalanceTests: XCTestCase {
         let owed = Money(fen:-50)
         XCTAssertEqual(ShowerStartBlock.balanceNegative.text(clear:false, balance:owed), "校园卡欠了 ¥0.50，充上再来洗。")
         XCTAssertEqual(ShowerStartBlock.balanceNegative.text(clear:true, balance:owed), "校园卡余额 -¥0.50；请充值后再开始洗澡")
+        XCTAssertEqual(ShowerStartBlock.balanceLine(Money(fen:0), clear:false), "校园卡没余额了，充上再来洗。")
+        XCTAssertEqual(ShowerStartBlock.balanceLine(Money(fen:0), clear:true), "校园卡余额 ¥0.00；请充值后再开始洗澡")
         XCTAssertEqual(ShowerStartBlock.balanceLine(Money(fen:-12345), clear:false), "校园卡欠了 ¥123.45，充上再来洗。")
         XCTAssertEqual(ShowerStartBlock.balanceLine(Money(fen:-1), clear:true), "校园卡余额 -¥0.01；请充值后再开始洗澡")
         // Without the amount (never drawn: the balance is known when it refuses).

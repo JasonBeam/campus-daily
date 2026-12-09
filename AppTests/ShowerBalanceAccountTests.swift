@@ -26,6 +26,7 @@ final class ShowerBalanceAccountTests: XCTestCase {
         private var _failBalance = false
         private var _holdRecords = false
         private var _asked = 0
+        private var _recordsAsked = 0
         private var waiting: CheckedContinuation<Void, Never>?
         private var recordsWaiting: CheckedContinuation<Void, Never>?
         init(yuan: Double) { _yuan = yuan }
@@ -40,6 +41,7 @@ final class ShowerBalanceAccountTests: XCTestCase {
         var isHoldingRecords: Bool { lock.withLock { recordsWaiting != nil } }
         func releaseRecords() { lock.withLock { let w = recordsWaiting; recordsWaiting = nil; _holdRecords = false; return w }?.resume() }
         var balanceAsked: Int { lock.withLock { _asked } }
+        var recordsAsked: Int { lock.withLock { _recordsAsked } }
         var isHolding: Bool { lock.withLock { waiting != nil } }
         func release() { lock.withLock { let w = waiting; waiting = nil; _hold = false; return w }?.resume() }
 
@@ -49,6 +51,7 @@ final class ShowerBalanceAccountTests: XCTestCase {
                 return Self.json(#"{"code":0,"msg":"获取成功","data":[{"custid":"SYNTHETIC-CUST","custunionid":"\#(card)","custname":"测试员"}]}"#)
             }
             if path.hasSuffix("/getRecordList") {
+                lock.withLock { _recordsAsked += 1 }
                 if holdRecords { await withCheckedContinuation { c in lock.withLock { recordsWaiting = c } } }
                 throw ServiceError.offline
             }
@@ -87,7 +90,7 @@ final class ShowerBalanceAccountTests: XCTestCase {
     /// Person A signed in (card session stored), hot water set up and matched.
     func models() async throws -> (CampusModel, ShowerModel) {
         try StoredSchoolVault(store:store).saveEcyktSession(EcyktSession(token:"SYNTHETIC-A", syscustid:"SYNTHETIC-SYS",
-                                                                         cardUnionID:"SYNTHETIC-CARD-A"))
+                                                                         custid:"SYNTHETIC-CUST", cardUnionID:"SYNTHETIC-CARD-A"))
         var binding = Fixture.binding
         binding.matchedAt = Date(timeIntervalSince1970:1_800_000_000)
         binding.peripheralID = "P"
@@ -138,6 +141,74 @@ final class ShowerBalanceAccountTests: XCTestCase {
         XCTAssertTrue(shower.mayStart)
     }
 
+    /// The production binding does not trust an earlier positive cache. A newly read debt stops
+    /// the same start before Bluetooth and before the platform's authorize request.
+    func testStartRefusesWhenTheOnlineReadReplacesPositiveCacheWithDebt() async throws {
+        access.authorization = .allowed
+        school.yuan = 12.5
+        let (campus, shower) = try await models()
+        await campus.refresh(force:true)
+        XCTAssertEqual(shower.balance?.amount, Money(fen:1250))
+        // The refresh commits this synthetic login's session epoch. Bind the fixture to it just
+        // as the production onboarding does, so this test reaches the balance gate.
+        try ShowerEpochOwnership.recordCurrentOwner(store:store)
+        let reads = school.balanceAsked
+        let recordReads = school.recordsAsked
+        school.yuan = -0.5
+
+        let refusal = await shortcutRefusal(shower)
+
+        XCTAssertNotNil(refusal)
+        XCTAssertEqual(school.balanceAsked, reads + 1, "the start made its own online read; refusal: \(refusal ?? "nil")")
+        XCTAssertEqual(school.recordsAsked, recordReads, "the start did not run a full home refresh")
+        XCTAssertEqual(shower.balance?.amount, Money(fen:-50))
+        XCTAssertEqual(link.connects, 0)
+        XCTAssertEqual(http.sent, 0)
+    }
+
+    /// A failed online read also fails closed; the earlier positive cache is not a fallback.
+    func testStartRefusesWhenItsOnlineBalanceReadFails() async throws {
+        access.authorization = .allowed
+        school.yuan = 12.5
+        let (campus, shower) = try await models()
+        await campus.refresh(force:true)
+        XCTAssertEqual(shower.balance?.amount, Money(fen:1250))
+        try ShowerEpochOwnership.recordCurrentOwner(store:store)
+        let reads = school.balanceAsked
+        let recordReads = school.recordsAsked
+        school.failBalance = true
+
+        let refusal = await shortcutRefusal(shower)
+
+        XCTAssertNotNil(refusal)
+        XCTAssertEqual(school.balanceAsked, reads + 1, "the start made its own online read; refusal: \(refusal ?? "nil")")
+        XCTAssertEqual(school.recordsAsked, recordReads, "the start did not run a full home refresh")
+        XCTAssertNil(shower.balance)
+        XCTAssertEqual(link.connects, 0)
+        XCTAssertEqual(http.sent, 0)
+    }
+
+    /// A good answer continues immediately into the existing controller flow. The start does not
+    /// wait for card records or any other part of the home refresh.
+    func testStartWithAPositiveBalanceUsesOnlyTheLightweightRead() async throws {
+        access.authorization = .allowed
+        school.yuan = 12.5
+        link.replies = [FakeFramesApp.idle, FakeFramesApp.active]
+        let (campus, shower) = try await models()
+        await campus.refresh(force:true)
+        try ShowerEpochOwnership.recordCurrentOwner(store:store)
+        let reads = school.balanceAsked
+        let recordReads = school.recordsAsked
+
+        XCTAssertEqual(shower.tapStart(.page), .started(firstCheck:false))
+        await settle(shower)
+
+        XCTAssertEqual(school.balanceAsked, reads + 1)
+        XCTAssertEqual(school.recordsAsked, recordReads)
+        XCTAssertEqual(link.connects, 1)
+        XCTAssertEqual(http.sent, 1)
+    }
+
     // MARK: 退出登录
 
     /// 退出登录 takes the balance away in the same step (no wait): no −0.50 of A is left behind.
@@ -151,6 +222,7 @@ final class ShowerBalanceAccountTests: XCTestCase {
     /// A start reading the controller when 退出登录 comes: its permit is revoked there and then.
     func testSignOutRevokesAStartThatHasNotAuthorized() async throws {
         link.holdExchange = true
+        school.yuan = 12.5
         let (campus, shower) = try await models()
         shower.noteBalance(Self.positive)
         XCTAssertEqual(shower.tapStart(.page), .started(firstCheck:false))
@@ -189,6 +261,7 @@ final class ShowerBalanceAccountTests: XCTestCase {
     /// or Siri) gets anywhere, and A's balance is gone.
     func testASwitchBlocksAndClearsBeforeItsFirstWait() async throws {
         link.holdExchange = true
+        school.yuan = 12.5
         let (campus, shower) = try await models()
         shower.noteBalance(Self.positive)
         XCTAssertEqual(shower.tapStart(.page), .started(firstCheck:false))
@@ -278,6 +351,7 @@ final class ShowerBalanceAccountTests: XCTestCase {
     /// start and Siri are tried: no authorize request goes out, then or after.
     func testARealLoginOfAnotherCardHoldsHotWaterBeforeItsCleanUp() async throws {
         link.holdExchange = true
+        school.yuan = 12.5
         let (campus, shower) = try await models()
         shower.noteBalance(Self.positive)
         XCTAssertEqual(shower.tapStart(.page), .started(firstCheck:false))
@@ -488,7 +562,7 @@ final class ShowerBalanceAccountTests: XCTestCase {
     }
 
     /// A current round that really couldn't read the balance (its request failed) makes it
-    /// unknown: the earlier −0.50 no longer refuses a start.
+    /// unknown: the earlier −0.50 no longer greys out the online re-check.
     func testACurrentRoundThatCantReadTheBalanceMakesItUnknown() async throws {
         let (campus, shower) = try await models()
         await campus.refresh(force:true)

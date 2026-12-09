@@ -115,6 +115,7 @@ enum Fixture {
                                   applicationSupport: support, sharedDidChange: {})
     let gate = LiveShowerGate()
     let model = ShowerModel(services: services, reminders: .sample(defaults: services.defaults), activities: nil, gate: gate)
+    model.noteBalance(ShowerBalance(amount:Money(fen:1250), readAt:Date()))
     return (model, SampleMode(gate: gate))
 }
 

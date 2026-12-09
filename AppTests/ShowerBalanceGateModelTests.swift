@@ -12,7 +12,7 @@ import Core
 
 /// 开始洗澡 below a zero balance (`ShowerBalanceGate`), on the live model: every way in (home, the
 /// 热水洗澡 screen, 清爽's dock, 再试一次, 开始下一次洗澡, the first check, Siri) is refused before
-/// anything is asked for or sent; zero, a positive balance and no balance start as today; a
+/// anything is asked for or sent; zero, an unknown balance and a stale balance fail closed; a
 /// shower already on is never touched; debt allowed on this phone lets −0.50 start, and taking
 /// that back takes back a start that hasn't sent its authorize request. On fake stores, a
 /// scripted controller and a platform that counts its requests: nothing real is read or sent.
@@ -67,6 +67,7 @@ final class ShowerBalanceGateModelTests: XCTestCase {
                                       applicationSupport:try Fixture.supportWithProfile(), sharedDidChange:{})
         let model = ShowerModel(services:services, reminders:.sample(defaults:services.defaults), activities:nil,
                                 gate:LiveShowerGate(), bluetoothAccess:access)
+        model.noteBalance(Self.balance(fen:1250))
         if allowsDebt { model.setAllowsDebt(true) }
         await model.reloadProfile()
         await waitUntil { model.gateRecord != .notLoaded && model.engine != nil }
@@ -192,6 +193,26 @@ final class ShowerBalanceGateModelTests: XCTestCase {
         XCTAssertEqual(http.sent, 0)
     }
 
+    /// A previously positive cache does not authorize the page's separate next-start path.
+    func testNextRereadsTheBalanceBeforeConnecting() async throws {
+        let shower = try await model(record:stopped)
+        XCTAssertTrue(shower.mayStartNext)
+        var reads = 0
+        shower.balanceReader = {
+            reads += 1
+            return Self.owed
+        }
+        let intent = ShowerStartIntent(entry:.page, kind:.next, binding:matched, generation:shower.startGeneration,
+                                       firstCheck:false, phase:.starting, showingPage:false)
+
+        let went = await shower.startNext(intent)
+
+        XCTAssertFalse(went)
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(shower.balance?.amount, Self.owed.amount)
+        assertNothingSent(shower, "next online balance check")
+    }
+
     /// The first check, never asked for Bluetooth: no explainer and no system alert.
     func testFirstCheckNeverExplainsOrAsks() async throws {
         access.authorization = .notDetermined
@@ -271,12 +292,12 @@ final class ShowerBalanceGateModelTests: XCTestCase {
         XCTAssertEqual(shower.nextBlock, .balanceNegative, "the line under 开始下一次洗澡")
     }
 
-    /// Nothing below zero: no line under 开始下一次洗澡.
-    func testNoNextBlockWithoutTheBalance() async throws {
+    /// An unknown balance offers an online re-check; zero shows the balance reason.
+    func testNextBlockOnlyForNonPositiveBalance() async throws {
         let shower = try await model(record:stopped)
         XCTAssertNil(shower.nextBlock)
         shower.noteBalance(Self.balance(fen:0))
-        XCTAssertNil(shower.nextBlock)
+        XCTAssertEqual(shower.nextBlock, .balanceNegative)
     }
 
     /// Siri doesn't put the balance over the reasons that come first: the account's.
@@ -435,22 +456,55 @@ final class ShowerBalanceGateModelTests: XCTestCase {
 
     // MARK: Allowed
 
-    /// Zero, a positive balance and no balance start as today.
-    func testZeroPositiveAndUnknownStart() async throws {
-        let cases: [(String, ShowerBalance?)] = [("zero", Self.balance(fen:0)), ("positive", Self.balance(fen:1250)), ("unknown", nil)]
+    /// A current positive balance starts. Zero is refused by the button; unknown and stale values
+    /// may request an online read, but without one they never reach Bluetooth or authorize.
+    func testOnlyACurrentPositiveBalanceStarts() async throws {
+        let cases: [(String, ShowerBalance?)] = [("zero", Self.balance(fen:0)), ("unknown", nil),
+            ("stale", ShowerBalance(amount:Money(fen:1250), readAt:Date().addingTimeInterval(-ShowerBalanceGate.maximumAge - 1)))]
         for (label, value) in cases {
             fresh()
-            link.replies = [FakeFramesApp.idle]
             let shower = try await model()
             shower.noteBalance(value)
-            XCTAssertFalse(shower.balanceBlocks, label)
-            XCTAssertTrue(shower.mayStart, label)
-            XCTAssertNil(shower.startBlock, label)
+            if label == "zero" {
+                XCTAssertTrue(shower.balanceBlocks)
+                XCTAssertFalse(shower.mayStart)
+                XCTAssertEqual(shower.tapStart(.page), .notAllowed)
+            } else {
+                XCTAssertFalse(shower.balanceBlocks, label)
+                XCTAssertTrue(shower.mayStart, label)
+                XCTAssertEqual(shower.tapStart(.page), .started(firstCheck:false), label)
+            }
+            await settle(shower)
+            assertNothingSent(shower, label)
+        }
+        link.replies = [FakeFramesApp.idle]
+        let shower = try await model()
+        XCTAssertEqual(shower.tapStart(.page), .started(firstCheck:false))
+        await settle(shower)
+        XCTAssertEqual(link.connects, 1)
+        XCTAssertEqual(http.sent, 1)
+    }
+
+    /// The production path reads again before Bluetooth. A failed read and a freshly read zero
+    /// both stop here; a positive answer lets the same start continue.
+    func testOnlineBalanceReadDecidesBeforeBluetooth() async throws {
+        for (label, read) in [("failed", nil), ("zero", Self.balance(fen:0))] as [(String, ShowerBalance?)] {
+            fresh()
+            let shower = try await model()
+            shower.balanceReader = { read }
             XCTAssertEqual(shower.tapStart(.page), .started(firstCheck:false), label)
             await settle(shower)
-            XCTAssertEqual(link.connects, 1, label)
-            XCTAssertEqual(http.sent, 1, "\(label): the authorize request went")
+            assertNothingSent(shower, label)
         }
+        fresh()
+        link.replies = [FakeFramesApp.idle]
+        let shower = try await model()
+        shower.noteBalance(nil)
+        shower.balanceReader = { Self.balance(fen:1250) }
+        XCTAssertEqual(shower.tapStart(.page), .started(firstCheck:false))
+        await settle(shower)
+        XCTAssertEqual(link.connects, 1)
+        XCTAssertEqual(http.sent, 1)
     }
 
     /// Debt allowed on this phone: −0.50 starts.
@@ -519,11 +573,11 @@ final class ShowerBalanceGateModelTests: XCTestCase {
         XCTAssertEqual(http.sent, 0)
     }
 
-    /// Turning debt off over a balance that isn't below zero takes nothing back.
+    /// Turning debt off over a positive balance takes nothing back.
     func testTurningDebtOffOverAGoodBalanceLeavesTheStart() async throws {
         link.holdExchange = true
         let shower = try await model(allowsDebt:true)
-        shower.noteBalance(Self.balance(fen:0))
+        shower.noteBalance(Self.balance(fen:1))
         XCTAssertEqual(shower.tapStart(.page), .started(firstCheck:false))
         await waitUntil { self.link.isHolding }
         shower.setAllowsDebt(false)
@@ -541,6 +595,7 @@ final class ShowerBalanceGateModelTests: XCTestCase {
             link.holdExchange = true
             let shower = try await model()
             shower.noteBalance(before)
+            shower.balanceReader = { Self.balance(fen:1250) }
             XCTAssertEqual(shower.tapStart(.page), .started(firstCheck:false), label)
             await waitUntil { self.link.isHolding }
             let permit = shower.startSlot?.permit

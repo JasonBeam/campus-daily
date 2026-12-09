@@ -83,6 +83,40 @@ extension SchoolSession {
         return page
     }
 
+    /// The only school read a hot-water start waits for. With the saved card id, liveness and
+    /// balance run in parallel; card records, electricity and the home snapshot are not read.
+    /// Nothing is minted or written, and a session/account change anywhere during the read
+    /// makes its answer unusable.
+    public func showerBalance() async -> CardBalanceRead? {
+        do {
+            if let epoch = try vault.sessionEpoch(), !epoch.allowsRefreshCommit { return nil }
+            guard let stored = try vault.ecyktSession() else { return nil }
+            let started = signOutGeneration
+            let person = personGeneration
+            let amount: Money
+            if let custid = stored.custid, !custid.isEmpty {
+                async let cards = ecykt.boundCards(stored)
+                async let balance = ecykt.balance(stored, custid:custid)
+                let (bound, read) = try await (cards, balance)
+                guard let card = bound.first(where: { $0.unionID != nil && $0.unionID == stored.cardUnionID }),
+                      Self.isBoundCard(card, of:stored) else { return nil }
+                amount = read
+            } else {
+                let (card, _) = try await liveCard(stored)
+                guard Self.isBoundCard(card, of:stored) else { return nil }
+                amount = try await ecykt.balance(stored, custid:card.custid)
+            }
+            guard started == signOutGeneration, person == personGeneration,
+                  try vault.sessionEpoch()?.allowsRefreshCommit != false,
+                  let current = try vault.ecyktSession(),
+                  current.token == stored.token, current.syscustid == stored.syscustid,
+                  current.cardUnionID == stored.cardUnionID, current.cardIsFallback != true else { return nil }
+            return CardBalanceRead(amount:amount, readAt:now(), person:person)
+        } catch {
+            return nil
+        }
+    }
+
     /// Keeps `live` (latest ciphertexts) only while the stored session is still `base` (same
     /// token and syscustid). The other process may have stored a newer one meanwhile, which
     /// stays; this call used its own live session all the same. The compare and the save run

@@ -10,6 +10,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 
 data class CampusConfig(val syscustid:String = "", val token:String = "", val areaCode:String = "", val custid:String = "",
                         val timestamp:String = "", val userAgent:String = "", val dorm:String = "",
@@ -93,10 +95,32 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
         }
         val data = call("/ykt-mini/scanpay/getUserBalance", c,
             JSONObject().put("syscustid",balanceId).put("custid",cardId))
-        val amount = if (data is JSONObject) data.opt("balance") else data
-        val text = when(amount) { is Number -> amount.toString(); is String -> amount.trim(); else -> error("校园卡余额格式异常") }
+        balanceText(data)
+    }
+
+    /** Hot-water starts wait for liveness and balance in parallel, never the home's other reads. */
+    suspend fun showerBalance(c:CampusConfig):String = withContext(Dispatchers.IO) {
+        validate(c)
+        if(c.custid.isBlank()) return@withContext balance(c)
+        coroutineScope {
+            val cards=async { call("/ykt-mini/api/customer/getSysBindCustInfo",c,
+                JSONObject().put("areacode",c.areaCode).put("version",c.campusVersion).put("appid","wx7077a0b57d156efe")) as? JSONArray
+                ?: error("校园卡列表格式异常") }
+            val data=async { call("/ykt-mini/scanpay/getUserBalance",c,
+                JSONObject().put("syscustid",c.syscustid).put("custid",c.custid)) }
+            val rows=cards.await(); val list=(0 until rows.length()).map { rows.getJSONObject(it) }
+            val card=list.singleOrNull { it.optString("custid")==c.custid }
+                ?: error("校园卡已变化，请重新登录并核对后再开始洗澡")
+            require(!card.has("syscustid") || card.optString("syscustid")==c.syscustid) { "校园卡账号不匹配，请重新登录" }
+            balanceText(data.await())
+        }
+    }
+
+    private fun balanceText(data:Any):String {
+        val amount=if(data is JSONObject)data.opt("balance") else data
+        val text=when(amount) { is Number -> amount.toString(); is String -> amount.trim(); else -> error("校园卡余额格式异常") }
         require(text.matches(Regex("[+-]?[0-9]+(\\.[0-9]+)?")))
-        text
+        return text
     }
 
     open suspend fun readDormIdentity(c: CampusConfig, profile: HotWaterProfile): DormIdentity = withContext(Dispatchers.IO) {

@@ -62,6 +62,7 @@ final class ShowerModelRetainedTests: XCTestCase {
         let model = ShowerModel(services:services, reminders:.sample(defaults:services.defaults), activities:nil, gate:LiveShowerGate())
         await model.reloadProfile()
         await waitUntil { model.gateRecord != .notLoaded }
+        model.noteBalance(ShowerBalance(amount:Money(fen:1250), readAt:Date()))
         XCTAssertNil(model.retained)
 
         _ = try? await model.startFromShortcut(clear:false)
