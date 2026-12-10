@@ -69,15 +69,26 @@ class WaterIdentityResolverTest {
         assertTrue(msg.contains("无法读取"))
         assertEquals(2,disconnected);assertEquals(2,scans)
     }
-    @Test fun serverMacHintSkipsScanWhenHardwareIdMatches()=runTest {
-        val calls=mutableListOf<String>()
-        val result=resolveWaterIdentity("AABBCCDD",null,{fail("unexpected scan");emptyList()},
+    @Test fun unreachableServerMacHintDoesNotDelayFindingScannedController()=runTest {
+        val calls=mutableListOf<String>();var scans=0
+        val result=resolveWaterIdentity("AABBCCDD",null,{scans++;listOf("own")},
+            {calls+=it;if(it=="02:00:00:00:00:01")delay(25_000);frame("AABBCCDD")},
+            {fail("verified target must remain connected")},
+            hintAddress="02:00:00:00:00:01")
+        assertEquals("own",result.address)
+        assertEquals(listOf("own"),calls)
+        assertEquals(1,scans)
+    }
+    @Test fun unseenServerMacHintIsTriedAsFallbackAfterScanMisses()=runTest {
+        val calls=mutableListOf<String>();var scans=0
+        val result=resolveWaterIdentity("AABBCCDD",null,{scans++;emptyList()},
             {calls+=it;frame("AABBCCDD")},{fail("verified target must remain connected")},
             hintAddress="02:00:00:00:00:01")
         assertEquals("02:00:00:00:00:01",result.address)
         assertEquals(listOf("02:00:00:00:00:01"),calls)
+        assertEquals(2,scans)
     }
-    @Test fun busyServerMacHintFallsBackToScanAndFindsIdleController()=runTest {
+    @Test fun busyServerMacHintDuringScanFallsThroughToIdleController()=runTest {
         val calls=mutableListOf<String>();var scans=0;var disconnected=0
         val result=resolveWaterIdentity("AABBCCDD",null,{scans++;listOf("02:00:00:00:00:01","real-own")},
             {calls+=it;if(it=="02:00:00:00:00:01")byteArrayOf(0xA5.toByte()) else frame("AABBCCDD")},{disconnected++},

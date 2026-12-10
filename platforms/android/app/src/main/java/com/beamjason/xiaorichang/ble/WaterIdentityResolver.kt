@@ -48,16 +48,10 @@ internal suspend fun resolveWaterIdentity(
         finally {if(!keepConnected)disconnect()}
     }
     preferredAddress?.takeIf{it.isNotBlank()}?.let{attempt(it)?.let{return it}}
-    hintAddress?.takeIf{it.isNotBlank()}?.let{attempt(it)?.let{return it}}
     var candidates=scan().distinct()
     if(candidates.isEmpty()) {
         // Android BLE scans can miss advertisements in a single window on busy radios.
         candidates=scan().distinct()
-    }
-    if(candidates.isEmpty()) {
-        if(sawBusy)error("附近水控正在使用，暂时无法读取水控编号，请确认停水后重试")
-        if(wrongIdentity)error("未读到本宿舍水控编号；附近设备编号不匹配，请靠近本宿舍水控后重试")
-        error("未发现水控，请靠近设备并确认蓝牙已开启")
     }
     for(address in candidates.take(16))attempt(address)?.let{return it}
     currentCoroutineContext().ensureActive()
@@ -69,9 +63,14 @@ internal suspend fun resolveWaterIdentity(
         for(address in candidates.take(16))attempt(address)?.let{return it}
         currentCoroutineContext().ensureActive()
         if(candidates.size>16)error("附近同名设备较多，请更靠近自己的水控后重试")
-        if(sawBusy && wrongIdentity)error("附近有水控正在使用（暂时无法读取编号），其余设备编号不匹配，请确认本宿舍水控空闲后重试")
-        if(sawBusy)error("附近水控正在使用，暂时无法读取水控编号，请确认停水后重试")
-        error("未读到本宿舍水控编号；附近设备编号不匹配，请靠近本宿舍水控后重试")
     }
+    // Try an unverified server-supplied MAC only after scan candidates so an unreachable
+    // hint never delays normal discovery by a connect timeout.
+    hintAddress?.takeIf{it.isNotBlank()}?.let{attempt(it)?.let{return it}}
+    currentCoroutineContext().ensureActive()
+    if(sawBusy && wrongIdentity)error("附近有水控正在使用（暂时无法读取编号），其余设备编号不匹配，请确认本宿舍水控空闲后重试")
+    if(sawBusy)error("附近水控正在使用，暂时无法读取水控编号，请确认停水后重试")
+    if(wrongIdentity)error("未读到本宿舍水控编号；附近设备编号不匹配，请靠近本宿舍水控后重试")
+    if(candidates.isEmpty() && tried.isEmpty())error("未发现水控，请靠近设备并确认蓝牙已开启")
     error("暂时无法读取水控编号，请靠近设备后重试")
 }
