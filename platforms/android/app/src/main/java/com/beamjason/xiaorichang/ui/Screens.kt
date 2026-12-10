@@ -340,7 +340,7 @@ fun ReminderSettingsScreen(padding:PaddingValues,enabled:Boolean,onChange:(Boole
 }
 
 @Composable
-fun UpdateSettingsScreen(padding:PaddingValues,s:UpdateState,onChange:(Boolean)->Unit,check:()->Unit,open:()->Unit,download:()->Unit={},allowsDebtShower:Boolean=false,debtTurnOffUnstored:Boolean=false,onUnlockDebtShower:(String)->Boolean={false},onSetAllowsDebtShower:(Boolean)->Unit={}) {
+fun UpdateSettingsScreen(padding:PaddingValues,s:UpdateState,onChange:(Boolean)->Unit,check:()->Unit,open:()->Unit,download:()->Unit={},allowsDebtShower:Boolean=false,debtTurnOffUnstored:Boolean=false,onUnlockDebtShower:(String)->Boolean={false},onSetAllowsDebtShower:(Boolean)->Unit={},onDownload:()->Unit={},onInstall:()->Unit={}) {
     val visit=remember { DebtShowerVisit() }
     val haptic=LocalHapticFeedback.current
     var rowShown by remember { mutableStateOf(allowsDebtShower || debtTurnOffUnstored) }
@@ -356,11 +356,18 @@ fun UpdateSettingsScreen(padding:PaddingValues,s:UpdateState,onChange:(Boolean)-
         if(rowShown) DebtShowerSectionCard(allowsDebtShower,debtTurnOffUnstored,onSetAllowsDebtShower,rounded=false)
         Group {
             Row(verticalAlignment=Alignment.CenterVertically){NativeText("版本更新提醒",Modifier.weight(1f));Switch(s.enabled,onChange)}
-            TextButton(check,enabled=!s.checking){NativeText(if(s.checking)"正在检查…" else "检查更新")}
+            TextButton(check,enabled=!s.checking && !s.downloading){NativeText(if(s.checking)"正在检查…" else "检查更新")}
             if(s.message!="仅检查 GitHub 正式版，不会自动安装。")Hint(s.message)
-            if(s.url!=null)TextButton(open){NativeText("查看更新说明与安装包")}
+            // 自托管更新：可直接下载安装的应用内升级。
+            when {
+                s.downloading -> { LinearProgressIndicator(progress={s.progress/100f},modifier=Modifier.fillMaxWidth()); Hint("正在下载安装包… ${s.progress}%") }
+                s.readyToInstall -> { ActionButton("安装新版本",onClick=onInstall); Hint("安装包已下载并校验完成。") }
+                s.packageUrl!=null -> ActionButton("下载并安装",onClick=onDownload)
+            }
+            s.downloadError?.let{Hint(it,true); TextButton(onDownload){NativeText("重试下载")}}
+            if(s.url!=null && s.packageUrl==null)TextButton(open){NativeText("查看更新说明与安装包")}
             if(s.failed)TextButton(download){NativeText("直接打开下载页")}
-            Hint("仅检查 GitHub 正式版，不会自动安装。")
+            Hint("联网检查正式版与自托管更新通道；自托管版本可直接在应用内下载安装，GitHub 版本仅提供说明。")
         }
     }
     DebtShowerUnlockDialog(
