@@ -47,6 +47,7 @@ class MainActivity:ComponentActivity() {
     }
 }
 private data class PendingPayment(val destination:PaymentDestination.Checkout,val accountId:String,val orderId:String)
+private data class PendingInstall(val file:java.io.File,val versionCode:Int,val sha256:String)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -172,31 +173,56 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
                 TextButton(onClick={pendingPayment=null}){Text("关闭")}
             }})
     }
-    val updates=remember{AppUpdates(activity.applicationContext)}
-    val updateState by updates.state.collectAsStateWithLifecycle()
     val apkInstaller=remember{ApkInstaller(activity.applicationContext)}
-    // 记录一次待安装：从“未知来源”设置返回后，若已授权就直接拉起系统安装器。
-    var pendingInstall by remember{mutableStateOf<java.io.File?>(null)}
+    val updates=remember{AppUpdates(activity.applicationContext,hasValidDownload={code,sha->apkInstaller.downloadedApk(code,sha)!=null},clearDownloads={apkInstaller.clearDownloads()})}
+    val updateState by updates.state.collectAsStateWithLifecycle()
+    // 记录一次待安装（绑定版本号与 SHA-256）：从“未知来源”设置返回后再次校验状态与安装包身份，避免安装旧包。
+    var pendingInstall by remember{mutableStateOf<PendingInstall?>(null)}
     val installSettingsIntent=remember{Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:${activity.packageName}"))}
+    fun launchVerifiedInstall(target:PendingInstall){scope.launch{
+        val current=updates.state.value
+        if(!current.readyToInstall || current.latestCode!=target.versionCode || !current.packageSha256.equals(target.sha256,ignoreCase=true) || !target.file.exists()) {
+            updates.invalidateDownload("安装包状态已更新，请重新下载")
+            apkInstaller.clearDownloads()
+            vm.notice("安装包已失效，请重新下载")
+            return@launch
+        }
+        runCatching{apkInstaller.verifyArchive(target.file,target.versionCode)}
+            .onFailure{
+                updates.invalidateDownload(message(it))
+                apkInstaller.clearDownloads()
+                vm.notice(message(it))
+                return@launch
+            }
+        runCatching{apkInstaller.install(target.file)}.onFailure{vm.notice("无法打开安装器：${it.message}")}
+    }}
     val installPermission=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()){
-        val file=pendingInstall;pendingInstall=null
-        if(file!=null && apkInstaller.canInstall())runCatching{apkInstaller.install(file)}.onFailure{vm.notice("无法打开安装器：${it.message}")}
-        else if(file!=null)vm.notice("仍未允许“安装未知应用”，更新已下载，授权后可再次点击安装")
+        val target=pendingInstall;pendingInstall=null
+        if(target!=null && apkInstaller.canInstall())launchVerifiedInstall(target)
+        else if(target!=null)vm.notice("仍未允许“安装未知应用”，更新已下载，授权后可再次点击安装")
     }
-    fun installApk(file:java.io.File){
-        if(apkInstaller.canInstall()||Build.VERSION.SDK_INT<26)runCatching{apkInstaller.install(file)}.onFailure{vm.notice("无法打开安装器：${it.message}")}
-        else {pendingInstall=file;runCatching{installPermission.launch(installSettingsIntent)}.onFailure{vm.notice("请到系统设置允许“安装未知应用”后重试")}}
+    fun installApk(target:PendingInstall){
+        if(apkInstaller.canInstall()||Build.VERSION.SDK_INT<26)launchVerifiedInstall(target)
+        else {pendingInstall=target;runCatching{installPermission.launch(installSettingsIntent)}.onFailure{pendingInstall=null;vm.notice("请到系统设置允许“安装未知应用”后重试")}}
     }
     fun downloadUpdate(){scope.launch{
-        if(updates.state.value.downloading)return@launch
-        val url=updates.state.value.packageUrl;if(url==null){vm.notice("当前没有可下载的安装包");return@launch}
-        val sha=updates.state.value.packageSha256;val size=updates.state.value.packageSize
+        val current=updates.state.value
+        if(current.downloading)return@launch
+        val url=current.packageUrl;val sha=current.packageSha256;val size=current.packageSize;val code=current.latestCode
+        if(url==null || sha==null || code<=0){vm.notice("当前没有可下载的安装包");return@launch}
+        pendingInstall=null
         updates.markDownloading()
         try {
-            val result=apkInstaller.download(url,sha,size){pct->updates.updateProgress(pct)}
-            updates.markReadyToInstall()
-            installApk(result.file)
-        } catch(e:Exception){updates.markDownloadFailed(message(e))}
+            val result=apkInstaller.download(url,code,sha,size){pct->updates.updateProgress(pct)}
+            if(updates.markReadyToInstall(code,result.sha256)) installApk(PendingInstall(result.file,code,result.sha256))
+            else apkInstaller.clearDownloads()
+        } catch(e:CancellationException){
+            updates.markDownloadCancelled()
+            apkInstaller.clearDownloads()
+            throw e
+        } catch(e:Exception){
+            updates.markDownloadFailed(message(e))
+        }
     }}
     fun openUpdate(){if(updates.state.value.packageUrl!=null){navigate("updates");downloadUpdate()}else updates.state.value.url?.let{activity.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(it)))}}
     if(updateState.prompt)AlertDialog(onDismissRequest=updates::dismiss,title={Text("发现新版本")},text={Text(updateState.message)},confirmButton={TextButton({updates.dismiss();if(updates.state.value.packageUrl!=null){navigate("updates");downloadUpdate()} else openUpdate()}){Text(if(updateState.packageUrl!=null)"立即更新" else "查看更新")}},dismissButton={TextButton(updates::dismiss){Text("稍后再说")}})
@@ -238,7 +264,7 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
         Box(contentModifier.background(MaterialTheme.colorScheme.background)) {
         when(page) {
             "reminders"->ReminderSettingsScreen(padding,remindersEnabled,::setLaundryReminders){runCatching{laundryReminders.test()}.onSuccess{vm.notice("已安排10秒测试提醒，请切到后台查看")}.onFailure{vm.notice(message(it))}}
-            "updates"->UpdateSettingsScreen(padding,updateState,{updates.setEnabled(it)},{scope.launch{updates.check(true)}},::openUpdate,{activity.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://jasonbeam.github.io/campus-daily/")))},state.allowsDebtShower,state.debtShowerTurnOffUnstored,vm::unlockDebtShower,{vm.setAllowsDebtShower(it)},{downloadUpdate()},{apkInstaller.downloadedApk()?.let(::installApk)})
+            "updates"->UpdateSettingsScreen(padding,updateState,{updates.setEnabled(it)},{scope.launch{updates.check(true)}},::openUpdate,{activity.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://jasonbeam.github.io/campus-daily/")))},state.allowsDebtShower,state.debtShowerTurnOffUnstored,vm::unlockDebtShower,{vm.setAllowsDebtShower(it)},{downloadUpdate()},{val s=updates.state.value;val sha=s.packageSha256;val file=if(s.readyToInstall && sha!=null)apkInstaller.downloadedApk(s.latestCode,sha) else null;if(file!=null && sha!=null)installApk(PendingInstall(file,s.latestCode,sha)) else {updates.invalidateDownload("安装包已失效或被清理，请重新下载");apkInstaller.clearDownloads()}})
             "advanced"->AdvancedSettingsScreen(state,padding,::navigate,glassEnabled,{enabled->glassEnabled=enabled;appearance.edit().putBoolean("glass",enabled).apply();mode=glassMode(activity,enabled)},::exportDiagnostics,{navigate("water");withBle("review")},::exportPassive)
             "usage"->Page(padding){Group{NativeText("在日常页打开热水或洗衣机，使用已保存的配置。");Hint("更换宿舍、重新登录或添加机器，可进入账号与设备设置。")}}
             "recharge"->RechargeMenuScreen(padding){browser->

@@ -20,17 +20,27 @@ data class UpdateState(
     val url: String? = null,
     val prompt: Boolean = false,
     val failed: Boolean = false,
-    // 自托管更新：可直接下载安装的新版本信息（仅当自托管 manifest 比本地新且带 APK 直链时存在）
+    // 自托管更新：可直接下载安装的新版本信息（仅当自托管 manifest 比本地新且不落后于 GitHub 时存在）
     val packageUrl: String? = null,
     val packageSha256: String? = null,
     val packageSize: Long = 0,
     val latestCode: Int = 0,
-    // 下载状态机
+    // 下载状态机：与已落盘安装包的 versionCode + sha256 强绑定
     val downloading: Boolean = false,
     val progress: Int = 0,
     val downloadError: String? = null,
-    val readyToInstall: Boolean = false
-)
+    val downloadedCode: Int = 0,
+    val downloadedSha256: String? = null
+) {
+    val readyToInstall: Boolean
+        get() = !downloading &&
+            packageUrl != null &&
+            packageSha256 != null &&
+            latestCode > 0 &&
+            downloadedCode == latestCode &&
+            downloadedSha256 != null &&
+            downloadedSha256.equals(packageSha256, ignoreCase = true)
+}
 
 data class AndroidRelease(val tag: String, val url: String, val code: Int, val json: String)
 
@@ -40,8 +50,8 @@ data class AndroidRelease(val tag: String, val url: String, val code: Int, val j
  *   "versionCode": 32,
  *   "versionName": "0.3.0-alpha30",
  *   "tag_name": "v0.3.0-alpha30",          // 可选，兼容 GitHub 风格
- *   "apk_url": "https://[DOMAIN]/campus-daily/CampusDaily-0.3.0-alpha30-code32-release.apk",
- *   "sha256": "…64 hex…",                   // 可选但强烈建议
+ *   "apk_url": "https://arousx.fun/campus-daily/CampusDaily-0.3.0-alpha30-code32-release.apk",
+ *   "sha256": "…64 hex…",                   // 必填，64 位十六进制 SHA-256
  *   "size": 12345678                         // 可选，字节
  * }
  * 也接受包一层 "release" / "android" 的写法。
@@ -51,10 +61,167 @@ data class SelfHostedRelease(
     val versionName: String,
     val tag: String,
     val apkUrl: String,
-    val sha256: String?,
+    val sha256: String,
     val size: Long,
     val json: String
 )
+
+sealed interface ResolvedUpdate {
+    val latestCode: Int
+    val newer: Boolean
+    val githubFallback: AndroidRelease?
+
+    data class SelfHosted(
+        val release: SelfHostedRelease,
+        override val newer: Boolean,
+        override val githubFallback: AndroidRelease? = null
+    ) : ResolvedUpdate {
+        override val latestCode: Int get() = release.versionCode
+    }
+
+    data class GitHub(
+        val release: AndroidRelease,
+        override val newer: Boolean
+    ) : ResolvedUpdate {
+        override val latestCode: Int get() = release.code
+        override val githubFallback: AndroidRelease get() = release
+    }
+}
+
+/**
+ * 双通道版本仲裁：
+ * - 当两边都可用时，取 versionCode 更高者；同版本优先自托管国内直链。
+ * - 若自托管清单落后于 GitHub（包括自托管 <= 本地而 GitHub > 本地），绝不屏蔽 GitHub 新版本。
+ * - 若仅一方可用，则使用可用通道。
+ */
+fun selectPreferredUpdate(
+    currentVersionCode: Int,
+    selfHosted: SelfHostedRelease?,
+    github: AndroidRelease?
+): ResolvedUpdate {
+    if (selfHosted != null && github != null) {
+        return if (github.code > selfHosted.versionCode) {
+            ResolvedUpdate.GitHub(github, newer = github.code > currentVersionCode)
+        } else {
+            ResolvedUpdate.SelfHosted(
+                release = selfHosted,
+                newer = selfHosted.versionCode > currentVersionCode,
+                githubFallback = github
+            )
+        }
+    }
+    if (selfHosted != null) {
+        return ResolvedUpdate.SelfHosted(
+            release = selfHosted,
+            newer = selfHosted.versionCode > currentVersionCode
+        )
+    }
+    requireNotNull(github) { "更新服务不可用" }
+    return ResolvedUpdate.GitHub(github, newer = github.code > currentVersionCode)
+}
+
+suspend fun resolveAndroidUpdate(
+    currentVersionCode: Int,
+    manifestUrl: String = AppUpdates.SELF_HOSTED_MANIFEST,
+    fetch: suspend (String) -> ByteArray
+): ResolvedUpdate {
+    val selfHosted = loadSelfHostedUpdate(manifestUrl, fetch)
+    var githubFailure: Exception? = null
+    val github = try {
+        loadAndroidUpdate(fetch)
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        githubFailure = e
+        null
+    }
+    if (selfHosted == null && github == null) {
+        throw githubFailure ?: IllegalStateException("更新服务不可用")
+    }
+    return selectPreferredUpdate(currentVersionCode, selfHosted, github)
+}
+
+fun applyResolvedUpdate(
+    current: UpdateState,
+    resolved: ResolvedUpdate,
+    prompt: Boolean,
+    hasMatchingDownload: (versionCode: Int, sha256: String) -> Boolean = { _, _ -> false }
+): UpdateState = when (resolved) {
+    is ResolvedUpdate.SelfHosted -> {
+        val r = resolved.release
+        val keepDownload = resolved.newer &&
+            current.downloadedCode == r.versionCode &&
+            current.downloadedSha256?.equals(r.sha256, ignoreCase = true) == true &&
+            hasMatchingDownload(r.versionCode, r.sha256)
+        current.copy(
+            checking = false,
+            failed = false,
+            url = if (resolved.newer) r.apkUrl else null,
+            packageUrl = if (resolved.newer) r.apkUrl else null,
+            packageSha256 = if (resolved.newer) r.sha256 else null,
+            packageSize = if (resolved.newer) r.size else 0,
+            latestCode = r.versionCode,
+            prompt = prompt,
+            downloadError = null,
+            progress = if (keepDownload) 100 else 0,
+            downloadedCode = if (keepDownload) current.downloadedCode else 0,
+            downloadedSha256 = if (keepDownload) current.downloadedSha256 else null,
+            message = if (resolved.newer) "发现 ${r.versionName}（版本号 ${r.versionCode}），可直接下载安装。" else "当前已是最新版本。"
+        )
+    }
+    is ResolvedUpdate.GitHub -> {
+        val r = resolved.release
+        current.copy(
+            checking = false,
+            failed = false,
+            url = if (resolved.newer) r.url else null,
+            packageUrl = null,
+            packageSha256 = null,
+            packageSize = 0,
+            latestCode = r.code,
+            prompt = prompt,
+            downloadError = null,
+            progress = 0,
+            downloadedCode = 0,
+            downloadedSha256 = null,
+            message = if (resolved.newer) "发现 ${r.tag}，可查看更新说明与安装包。" else "当前已是最新正式版或更新的测试版本。"
+        )
+    }
+}
+
+fun applyDownloadStarted(current: UpdateState): UpdateState =
+    current.copy(downloading = true, progress = 0, downloadError = null, downloadedCode = 0, downloadedSha256 = null)
+
+fun applyDownloadCompleted(current: UpdateState, versionCode: Int, sha256: String): UpdateState {
+    val matchesCurrentTarget = current.packageUrl != null &&
+        current.latestCode == versionCode &&
+        current.packageSha256?.equals(sha256, ignoreCase = true) == true
+    return if (matchesCurrentTarget) {
+        current.copy(
+            downloading = false,
+            progress = 100,
+            downloadError = null,
+            downloadedCode = versionCode,
+            downloadedSha256 = sha256
+        )
+    } else {
+        current.copy(
+            downloading = false,
+            progress = 0,
+            downloadedCode = 0,
+            downloadedSha256 = null
+        )
+    }
+}
+
+fun applyDownloadFailed(current: UpdateState, reason: String): UpdateState =
+    current.copy(downloading = false, progress = 0, downloadError = reason, downloadedCode = 0, downloadedSha256 = null)
+
+fun applyDownloadCancelled(current: UpdateState): UpdateState =
+    current.copy(downloading = false, progress = 0, downloadedCode = 0, downloadedSha256 = null)
+
+fun applyDownloadInvalidated(current: UpdateState, reason: String? = null): UpdateState =
+    current.copy(downloading = false, progress = 0, downloadedCode = 0, downloadedSha256 = null, downloadError = reason)
 
 fun readSelfHostedRelease(root: JSONObject, expectedHost: String? = null): SelfHostedRelease {
     val obj = root.optJSONObject("release") ?: root.optJSONObject("android") ?: root
@@ -122,13 +289,19 @@ fun readAndroidRelease(root: JSONObject): AndroidRelease {
     return AndroidRelease(tag, url, code, root.toString())
 }
 
-class AppUpdates(context: Context) {
+class AppUpdates(
+    context: Context,
+    private val hasValidDownload: (versionCode: Int, sha256: String) -> Boolean = { _, _ -> false },
+    private val clearDownloads: () -> Unit = {}
+) {
     private val prefs = context.getSharedPreferences("app.updates", Context.MODE_PRIVATE)
     private val mutable = MutableStateFlow(UpdateState(enabled = prefs.getBoolean("enabled", true)))
     val state = mutable.asStateFlow()
     private var lastSuccess = 0L
     private var lastFailure = 0L
     init {
+        // 冷启动时清理旧会话遗留缓存，防止历史安装包被误点安装。
+        clearDownloads()
         val cached = runCatching { readAndroidRelease(JSONObject(prefs.getString("cached", null) ?: error("no cache"))) }.getOrNull()
         if (cached != null) mutable.update { it.copy(url = if (cached.code > BuildConfig.VERSION_CODE) cached.url else null, message = "上次更新信息已保留，联网检查后确认最新版本。") }
     }
@@ -136,60 +309,46 @@ class AppUpdates(context: Context) {
     fun dismiss() { mutable.update { it.copy(prompt = false) } }
 
     // 下载状态回调由 UI 层注入（实际下载在 ApkInstaller 中做，避免数据层持有 Activity）
-    fun markDownloading() { mutable.update { it.copy(downloading = true, progress = 0, downloadError = null, readyToInstall = false) } }
+    fun markDownloading() { mutable.update(::applyDownloadStarted) }
     fun updateProgress(pct: Int) { mutable.update { it.copy(progress = pct.coerceIn(0, 100)) } }
-    fun markDownloadFailed(reason: String) { mutable.update { it.copy(downloading = false, downloadError = reason, progress = 0) } }
-    fun markReadyToInstall() { mutable.update { it.copy(downloading = false, progress = 100, readyToInstall = true, downloadError = null) } }
+    fun markDownloadFailed(reason: String) { mutable.update { applyDownloadFailed(it, reason) } }
+    fun markDownloadCancelled() { mutable.update(::applyDownloadCancelled) }
+    fun invalidateDownload(reason: String? = null) { mutable.update { applyDownloadInvalidated(it, reason) } }
+    fun markReadyToInstall(versionCode: Int, sha256: String): Boolean {
+        var accepted = false
+        mutable.update {
+            val next = applyDownloadCompleted(it, versionCode, sha256)
+            accepted = next.readyToInstall
+            next
+        }
+        return accepted
+    }
 
     suspend fun check(manual: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (mutable.value.checking || !manual && (!mutable.value.enabled || now - lastSuccess < 21_600_000 || now - lastFailure < 60_000)) return
+        if (mutable.value.checking || mutable.value.downloading || !manual && (!mutable.value.enabled || now - lastSuccess < 21_600_000 || now - lastFailure < 60_000)) return
         mutable.update { it.copy(checking = true, failed = false, downloadError = null) }
         try {
-            // 先尝试自托管通道（可直接下载安装），成功后比对版本号。
-            val selfHosted = withContext(Dispatchers.IO) {
-                loadSelfHostedUpdate(SELF_HOSTED_MANIFEST) { source -> httpGet(source) }
+            val resolved = withContext(Dispatchers.IO) {
+                resolveAndroidUpdate(BuildConfig.VERSION_CODE, SELF_HOSTED_MANIFEST) { source -> httpGet(source) }
             }
-            if (selfHosted != null) {
-                lastSuccess = now; lastFailure = 0
-                val newer = selfHosted.versionCode > BuildConfig.VERSION_CODE
-                val identity = "selfhost:${selfHosted.tag}:${selfHosted.versionCode}"
-                val prompt = newer && !manual && prefs.getString("prompt", null) != identity
-                if (prompt) prefs.edit().putString("prompt", identity).apply()
-                prefs.edit().putLong("checkedAt", now).apply()
-                mutable.update {
-                    it.copy(
-                        checking = false,
-                        url = if (newer) selfHosted.apkUrl else null,
-                        packageUrl = if (newer) selfHosted.apkUrl else null,
-                        packageSha256 = selfHosted.sha256,
-                        packageSize = selfHosted.size,
-                        latestCode = selfHosted.versionCode,
-                        prompt = prompt,
-                        message = if (newer) "发现 ${selfHosted.versionName}（版本号 ${selfHosted.versionCode}），可直接下载安装。" else "当前已是最新版本。"
-                    )
-                }
-                return
-            }
-            // 自托管不可用时回退到 GitHub 提示通道（只提示，不自动安装）。
-            val release = withContext(Dispatchers.IO) { loadAndroidUpdate { source -> httpGet(source) } }
             lastSuccess = now; lastFailure = 0
-            prefs.edit().putString("cached", release.json).putLong("checkedAt", now).apply()
-            val newer = release.code > BuildConfig.VERSION_CODE; val identity = "${release.tag}:${release.code}"
-            val prompt = newer && !manual && prefs.getString("prompt", null) != identity
-            if (prompt) prefs.edit().putString("prompt", identity).apply()
-            mutable.update {
-                it.copy(
-                    checking = false,
-                    url = if (newer) release.url else null,
-                    packageUrl = null,
-                    packageSha256 = null,
-                    packageSize = 0,
-                    latestCode = release.code,
-                    prompt = prompt,
-                    message = if (newer) "发现 ${release.tag}，可查看更新说明与安装包。" else "当前已是最新正式版或更新的测试版本。"
-                )
+            val editor = prefs.edit().putLong("checkedAt", now)
+            resolved.githubFallback?.let { editor.putString("cached", it.json) }
+            val identity = when (resolved) {
+                is ResolvedUpdate.SelfHosted -> "selfhost:${resolved.release.tag}:${resolved.release.versionCode}"
+                is ResolvedUpdate.GitHub -> "${resolved.release.tag}:${resolved.release.code}"
             }
+            val prompt = resolved.newer && !manual && prefs.getString("prompt", null) != identity
+            if (prompt) editor.putString("prompt", identity)
+            editor.apply()
+            var shouldClearCache = false
+            mutable.update { prev ->
+                val next = applyResolvedUpdate(prev, resolved, prompt, hasValidDownload)
+                shouldClearCache = !next.readyToInstall && (prev.downloadedCode > 0 || prev.downloadedSha256 != null)
+                next
+            }
+            if (shouldClearCache) clearDownloads()
         } catch (e: kotlinx.coroutines.CancellationException) {
             mutable.update { it.copy(checking = false) }; throw e
         } catch (_: Exception) {
