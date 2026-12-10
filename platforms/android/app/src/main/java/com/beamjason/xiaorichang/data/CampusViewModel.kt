@@ -442,7 +442,10 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         require(c.configured) { "请先登录学校账号，核对校园卡余额" }
         val value=try { campusApi.showerBalance(c) }
             catch(e:CancellationException){throw e}
-            catch(_:Exception){error("暂时无法核验校园卡余额，请检查网络或重新登录后再开始洗澡")}
+            catch(e:Exception){
+                val detail=e.message?.takeIf { it.contains("重新登录") || it.contains("校园卡") }
+                error(detail ?: "暂时无法核验校园卡余额，请检查网络或重新登录后再开始洗澡")
+            }
         check(_state.value.campus.sameCardSession(c)) { "学校账号已变化，请重新核对后再开始洗澡" }
         val next=_state.value.cache.copy(card=value,cardAt=System.currentTimeMillis(),cardOwner=c.cardOwner)
         write("campus.balance-cache",next.json())

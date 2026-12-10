@@ -15,11 +15,12 @@ import kotlinx.coroutines.coroutineScope
 
 data class CampusConfig(val syscustid:String = "", val token:String = "", val areaCode:String = "", val custid:String = "",
                         val timestamp:String = "", val userAgent:String = "", val dorm:String = "",
-                        val buildingId:String = "", val meterId:String = "", val campusVersion:String = "v1.1.55",val portalDormAddress:String="") {
+                        val buildingId:String = "", val meterId:String = "", val campusVersion:String = "v1.1.55",
+                        val portalDormAddress:String="", val cardUnionId:String="") {
     val configured get() = listOf(syscustid,token,areaCode).all { it.isNotBlank() }
     val owner get() = java.security.MessageDigest.getInstance("SHA-256").digest("$syscustid|$areaCode".toByteArray()).joinToString("") { "%02x".format(it) }
-    val cardOwner get() = java.security.MessageDigest.getInstance("SHA-256").digest("$syscustid|$areaCode|$custid".toByteArray()).joinToString("") { "%02x".format(it) }
-    fun sameCardSession(other:CampusConfig) = syscustid==other.syscustid && areaCode==other.areaCode && custid==other.custid && token==other.token
+    val cardOwner get() = java.security.MessageDigest.getInstance("SHA-256").digest("$syscustid|$areaCode|$custid|$cardUnionId".toByteArray()).joinToString("") { "%02x".format(it) }
+    fun sameCardSession(other:CampusConfig) = syscustid==other.syscustid && areaCode==other.areaCode && custid==other.custid && cardUnionId==other.cardUnionId && token==other.token
     // A meter selection is independent from the in-flight hot-water setup.
     fun sameDormSession(other:CampusConfig) = sameCardSession(other) && timestamp==other.timestamp && userAgent==other.userAgent &&
         campusVersion==other.campusVersion && portalDormAddress==other.portalDormAddress && dorm==other.dorm
@@ -48,7 +49,10 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
         val cards=call("/ykt-mini/api/customer/getSysBindCustInfo",c,JSONObject().put("areacode",c.areaCode)
             .put("version",c.campusVersion).put("appid","wx7077a0b57d156efe")) as? JSONArray ?: error("校园卡列表格式异常")
         val list=(0 until cards.length()).map { cards.getJSONObject(it) }
-        val card=list.singleOrNull { it.optString("custid")==c.custid } ?: list.singleOrNull() ?: error("请在学校页面确认要使用的校园卡")
+        val card=(if(c.cardUnionId.isNotBlank()) list.singleOrNull { it.optString("custunionid")==c.cardUnionId } else null)
+            ?: list.singleOrNull { it.optString("custid")==c.custid }
+            ?: list.singleOrNull()
+            ?: error("请在学校页面确认要使用的校园卡")
         val owner=login.getString("syscustid"); val id=card.optString("custid")
         require(id.isNotBlank() && (!card.has("syscustid") || card.optString("syscustid")==owner)) { "校园卡账号不匹配，请重新登录" }
         if(!login.has("timestamp") && c.timestamp.isNotBlank()) login.put("timestamp",c.timestamp)
@@ -106,13 +110,26 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
             val cards=async { call("/ykt-mini/api/customer/getSysBindCustInfo",c,
                 JSONObject().put("areacode",c.areaCode).put("version",c.campusVersion).put("appid","wx7077a0b57d156efe")) as? JSONArray
                 ?: error("校园卡列表格式异常") }
-            val data=async { call("/ykt-mini/scanpay/getUserBalance",c,
-                JSONObject().put("syscustid",c.syscustid).put("custid",c.custid)) }
+            val data=async {
+                try { Result.success(call("/ykt-mini/scanpay/getUserBalance",c,JSONObject().put("syscustid",c.syscustid).put("custid",c.custid))) }
+                catch(e:CancellationException) { throw e }
+                catch(e:Exception) { Result.failure(e) }
+            }
             val rows=cards.await(); val list=(0 until rows.length()).map { rows.getJSONObject(it) }
-            val card=list.singleOrNull { it.optString("custid")==c.custid }
-                ?: error("校园卡已变化，请重新登录并核对后再开始洗澡")
+            val card=if(c.cardUnionId.isNotBlank()) {
+                list.singleOrNull { it.optString("custunionid")==c.cardUnionId }
+            } else {
+                list.singleOrNull { it.optString("custid")==c.custid }
+            } ?: error("校园卡已变化，请重新登录并核对后再开始洗澡")
             require(!card.has("syscustid") || card.optString("syscustid")==c.syscustid) { "校园卡账号不匹配，请重新登录" }
-            balanceText(data.await())
+            val initial=data.await()
+            val freshCustId=card.optString("custid")
+            val raw=initial.getOrElse { failure ->
+                if(freshCustId.isNotBlank() && freshCustId!=c.custid) {
+                    call("/ykt-mini/scanpay/getUserBalance",c,JSONObject().put("syscustid",c.syscustid).put("custid",freshCustId))
+                } else throw failure
+            }
+            balanceText(raw)
         }
     }
 
@@ -245,9 +262,11 @@ fun parseOfficialSession(j:JSONObject):CampusConfig {
     val login=j.optJSONObject("loginInfo") ?: error("尚未连接校园卡，请完成学校官方登录后等待自动同步")
     val card=j.optJSONObject("custInfo")
     fun text(o:JSONObject?,key:String)=o?.opt(key)?.takeIf {it is String || it is Number}?.toString().orEmpty()
+    val unionId=text(card,"custunionid").ifBlank {text(login,"custunionid").ifBlank {text(j,"custunionid")}}
     val c=CampusConfig(text(login,"syscustid"),text(j,"logintoken"),text(j,"schoolid").ifBlank {text(login,"areacode")},
-        text(card,"custid").ifBlank {text(login,"custid").ifBlank {text(j,"custid")}},text(login,"timestamp"),text(j,"userAgent"))
-    require(c.configured && c.custid.isNotBlank() && listOf(c.syscustid,c.token,c.areaCode,c.custid,c.userAgent).all { it.length<=8192 && it.none(Char::isISOControl) }) { "校园卡信息尚未就绪，请等待自动同步或重试连接" }
+        text(card,"custid").ifBlank {text(login,"custid").ifBlank {text(j,"custid")}},text(login,"timestamp"),text(j,"userAgent"),
+        cardUnionId=unionId)
+    require(c.configured && c.custid.isNotBlank() && listOf(c.syscustid,c.token,c.areaCode,c.custid,c.cardUnionId,c.userAgent).all { it.length<=8192 && it.none(Char::isISOControl) }) { "校园卡信息尚未就绪，请等待自动同步或重试连接" }
     return c
 }
 
