@@ -68,4 +68,46 @@ class CampusRefreshParityTest {
         val failure=runCatching { api.showerBalance(config) }.exceptionOrNull()
         assertEquals("校园卡已变化，请重新登录并核对后再开始洗澡",failure?.message)
     }
+    @Test fun showerBalanceAcceptsRotatedCustIdWhenStableUnionIdMatches()=runBlocking {
+        val withUnion=config.copy(cardUnionId="union-1")
+        val api=CampusClient{path,_->
+            when {
+                path.endsWith("getSysBindCustInfo") -> JSONArray().put(JSONObject()
+                    .put("custid","rotated-custid-ciphertext").put("custunionid","union-1"))
+                path.endsWith("getUserBalance") -> "12.34"
+                else -> fail("unexpected request: $path")
+            }
+        }
+        assertEquals("12.34",api.showerBalance(withUnion))
+    }
+    @Test fun showerBalanceRetriesBalanceWithFreshCustIdWhenOldCiphertextFails()=runBlocking {
+        val withUnion=config.copy(cardUnionId="union-1")
+        val seenCustIds=Collections.synchronizedList(mutableListOf<String>())
+        val api=CampusClient{path,body->
+            when {
+                path.endsWith("getSysBindCustInfo") -> JSONArray().put(JSONObject()
+                    .put("custid","rotated-custid-2").put("custunionid","union-1"))
+                path.endsWith("getUserBalance") -> {
+                    val id=body.getString("custid"); seenCustIds+=id
+                    if(id=="rotated-custid-2") "1.83" else error("stale custid")
+                }
+                else -> fail("unexpected request: $path")
+            }
+        }
+        assertEquals("1.83",api.showerBalance(withUnion))
+        assertEquals(listOf(config.custid,"rotated-custid-2"),seenCustIds)
+    }
+    @Test fun showerBalanceRejectsDifferentUnionId()=runBlocking {
+        val withUnion=config.copy(cardUnionId="union-1")
+        val api=CampusClient{path,_->
+            when {
+                path.endsWith("getSysBindCustInfo") -> JSONArray().put(JSONObject()
+                    .put("custid",config.custid).put("custunionid","union-other"))
+                path.endsWith("getUserBalance") -> "12.34"
+                else -> fail("unexpected request: $path")
+            }
+        }
+        val failure=runCatching { api.showerBalance(withUnion) }.exceptionOrNull()
+        assertEquals("校园卡已变化，请重新登录并核对后再开始洗澡",failure?.message)
+    }
 }
