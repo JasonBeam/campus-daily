@@ -315,7 +315,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         val hintMac=normalizeBluetoothAddress(machine.bleName)
         val scanned=transport.scanCandidates(s.water.bleName,hintMac).ifEmpty { transport.scanCandidates(s.water.bleName,hintMac) }
         val found=if(hintMac!=null && scanned.none { normalizeBluetoothAddress(it.address)==hintMac }) {
-            listOf(BleCandidate(hintMac,s.water.bleName,0)) + scanned
+            scanned + listOf(BleCandidate(hintMac,s.water.bleName,0))
         } else scanned
         fun stillCurrent() = _state.value.campus.sameDormSession(s.campus) && _state.value.water==s.water && _state.value.dormSetup.selected==machine
         check(stillCurrent()){ "宿舍已变化，请重新扫描" }
