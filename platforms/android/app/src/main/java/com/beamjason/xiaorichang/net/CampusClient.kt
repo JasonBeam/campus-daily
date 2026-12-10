@@ -36,6 +36,14 @@ data class PowerMeter(val id:String,val room:String,val remaining:String,val bal
             j.optString("yesterday").takeUnless { it.isNullOrBlank() || it=="null" },j.optString("meterAt"))
     }
 }
+data class ShowerBalanceRead(val balance:String, val freshCustId:String? = null)
+
+internal fun applyVerifiedShowerCustId(current:CampusConfig, started:CampusConfig, freshCustId:String?):CampusConfig {
+    check(current.sameCardSession(started)) { "学校账号已变化，请重新核对后再开始洗澡" }
+    val validFresh=freshCustId?.takeIf { it.isNotBlank() && it.length<=8192 && it.none(Char::isISOControl) }
+    return if(validFresh!=null && current.cardUnionId.isNotBlank() && validFresh!=current.custid) current.copy(custid=validFresh) else current
+}
+
 data class CampusWebSession(val state:JSONObject,val cardId:String,val ownerId:String,val userAgent:String) {
     fun url(power:Boolean) = if(power) "https://ecykt.gdbtu.edu.cn/ykt-mini/api/electricnew/getPowerUrl?custid=${WaterProtocol.encodeForm(cardId)}&syscustid=${WaterProtocol.encodeForm(ownerId)}"
         else "https://ecykt.gdbtu.edu.cn/ykt-view/recharge?isbind=1"
@@ -103,9 +111,11 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
     }
 
     /** Hot-water starts wait for liveness and balance in parallel, never the home's other reads. */
-    suspend fun showerBalance(c:CampusConfig):String = withContext(Dispatchers.IO) {
+    suspend fun showerBalance(c:CampusConfig):String = showerBalanceRead(c).balance
+
+    suspend fun showerBalanceRead(c:CampusConfig):ShowerBalanceRead = withContext(Dispatchers.IO) {
         validate(c)
-        if(c.custid.isBlank()) return@withContext balance(c)
+        if(c.custid.isBlank()) return@withContext ShowerBalanceRead(balance(c))
         coroutineScope {
             val cards=async { call("/ykt-mini/api/customer/getSysBindCustInfo",c,
                 JSONObject().put("areacode",c.areaCode).put("version",c.campusVersion).put("appid","wx7077a0b57d156efe")) as? JSONArray
@@ -129,7 +139,8 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
                     call("/ykt-mini/scanpay/getUserBalance",c,JSONObject().put("syscustid",c.syscustid).put("custid",freshCustId))
                 } else throw failure
             }
-            balanceText(raw)
+            val reusableCustId=freshCustId.takeIf { it.isNotBlank() && it!=c.custid && c.cardUnionId.isNotBlank() }
+            ShowerBalanceRead(balanceText(raw), reusableCustId)
         }
     }
 

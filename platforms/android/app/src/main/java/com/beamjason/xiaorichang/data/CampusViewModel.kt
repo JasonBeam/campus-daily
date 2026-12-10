@@ -440,17 +440,19 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
     /** Every new authorization uses this read, never a cached or previously positive balance. */
     private suspend fun verifyShowerBalance(c:CampusConfig) {
         require(c.configured) { "请先登录学校账号，核对校园卡余额" }
-        val value=try { campusApi.showerBalance(c) }
+        val read=try { campusApi.showerBalanceRead(c) }
             catch(e:CancellationException){throw e}
             catch(e:Exception){
                 val detail=e.message?.takeIf { it.contains("重新登录") || it.contains("校园卡") }
                 error(detail ?: "暂时无法核验校园卡余额，请检查网络或重新登录后再开始洗澡")
             }
-        check(_state.value.campus.sameCardSession(c)) { "学校账号已变化，请重新核对后再开始洗澡" }
-        val next=_state.value.cache.copy(card=value,cardAt=System.currentTimeMillis(),cardOwner=c.cardOwner)
+        val current=_state.value.campus
+        val updatedCampus=applyVerifiedShowerCustId(current,c,read.freshCustId)
+        val next=_state.value.cache.copy(card=read.balance,cardAt=System.currentTimeMillis(),cardOwner=updatedCampus.cardOwner)
+        if(updatedCampus!=current) saveSettings(updatedCampus,_state.value.water)
         write("campus.balance-cache",next.json())
-        _state.update { it.copy(cache=next,cardError=null) }
-        ShowerBalanceGate.requirePositive(value)
+        _state.update { it.copy(campus=updatedCampus,cache=next,cardError=null) }
+        ShowerBalanceGate.requirePositive(read.balance)
     }
     fun reviewWater() = action("water") {
         transactionAllowed();check("verify" !in _state.value.busy){"正在核对设备，请稍候"}

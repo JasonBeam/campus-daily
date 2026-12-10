@@ -3,6 +3,7 @@ package com.beamjason.xiaorichang
 import com.beamjason.xiaorichang.data.CampusRefreshSchedule
 import com.beamjason.xiaorichang.net.CampusClient
 import com.beamjason.xiaorichang.net.CampusConfig
+import com.beamjason.xiaorichang.net.applyVerifiedShowerCustId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -109,5 +110,74 @@ class CampusRefreshParityTest {
         }
         val failure=runCatching { api.showerBalance(withUnion) }.exceptionOrNull()
         assertEquals("校园卡已变化，请重新登录并核对后再开始洗澡",failure?.message)
+    }
+    @Test fun consecutiveShowerBalanceReadsReuseVerifiedFreshCustIdWithoutSecondRetry()=runBlocking {
+        val started=config.copy(cardUnionId="union-1")
+        val seenCustIds=Collections.synchronizedList(mutableListOf<String>())
+        val api=CampusClient{path,body->
+            when {
+                path.endsWith("getSysBindCustInfo") -> JSONArray().put(JSONObject()
+                    .put("custid","rotated-custid-2").put("custunionid","union-1"))
+                path.endsWith("getUserBalance") -> {
+                    val id=body.getString("custid"); seenCustIds+=id
+                    if(id=="rotated-custid-2") "1.83" else error("stale custid")
+                }
+                else -> fail("unexpected request: $path")
+            }
+        }
+        val first=api.showerBalanceRead(started)
+        assertEquals("1.83",first.balance)
+        assertEquals("rotated-custid-2",first.freshCustId)
+        val updated=applyVerifiedShowerCustId(started,started,first.freshCustId)
+        assertEquals("rotated-custid-2",updated.custid)
+        seenCustIds.clear()
+        val second=api.showerBalanceRead(updated)
+        assertEquals("1.83",second.balance)
+        assertNull(second.freshCustId)
+        assertEquals(listOf("rotated-custid-2"),seenCustIds)
+    }
+    @Test fun accountChangeRejectsStaleShowerBalanceAndFreshCustIdWriteBack() {
+        val started=config.copy(cardUnionId="union-1")
+        for(changed in listOf(
+            started.copy(token="new-token"),
+            started.copy(syscustid="other-owner"),
+            started.copy(cardUnionId="union-2")
+        )) {
+            val err=runCatching { applyVerifiedShowerCustId(changed,started,"rotated-custid-2") }.exceptionOrNull()
+            assertEquals("学校账号已变化，请重新核对后再开始洗澡",err?.message)
+        }
+    }
+    @Test fun legacySessionWithoutCardUnionIdAndBalanceErrorBoundariesFailClosed()=runBlocking {
+        val legacyExactApi=CampusClient{path,_->
+            when {
+                path.endsWith("getSysBindCustInfo") -> JSONArray().put(JSONObject()
+                    .put("custid",config.custid).put("custunionid","union-1"))
+                path.endsWith("getUserBalance") -> "5.00"
+                else -> fail("unexpected request: $path")
+            }
+        }
+        val legacyRead=legacyExactApi.showerBalanceRead(config)
+        assertEquals("5.00",legacyRead.balance)
+        assertNull(legacyRead.freshCustId)
+
+        val malformedApi=CampusClient{path,_->
+            when {
+                path.endsWith("getSysBindCustInfo") -> JSONArray().put(JSONObject()
+                    .put("custid",config.custid).put("custunionid","union-1"))
+                path.endsWith("getUserBalance") -> "N/A"
+                else -> fail("unexpected request: $path")
+            }
+        }
+        assertTrue(runCatching { malformedApi.showerBalanceRead(config.copy(cardUnionId="union-1")) }.isFailure)
+
+        val networkFailApi=CampusClient{path,_->
+            when {
+                path.endsWith("getSysBindCustInfo") -> JSONArray().put(JSONObject()
+                    .put("custid",config.custid).put("custunionid","union-1"))
+                path.endsWith("getUserBalance") -> error("校园服务暂时无法连接")
+                else -> fail("unexpected request: $path")
+            }
+        }
+        assertEquals("校园服务暂时无法连接",runCatching { networkFailApi.showerBalanceRead(config.copy(cardUnionId="union-1")) }.exceptionOrNull()?.message)
     }
 }
