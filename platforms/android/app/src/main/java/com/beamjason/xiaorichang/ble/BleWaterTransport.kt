@@ -37,7 +37,10 @@ data class BleCandidate(val address:String,val name:String,val rssi:Int)
 interface WaterTransport {
     suspend fun connect(deviceName:String,expectedAddress:String?):String
     suspend fun connectVerified(deviceName:String,machineId:String,preferredAddress:String?=null,onProbe:(String)->Unit = {}):VerifiedWaterTarget
+    suspend fun connectVerified(deviceName:String,machineId:String,preferredAddress:String?,hintAddress:String?,onProbe:(String)->Unit = {}):VerifiedWaterTarget =
+        connectVerified(deviceName,machineId,preferredAddress,onProbe)
     suspend fun scanCandidates(name:String):List<BleCandidate>
+    suspend fun scanCandidates(name:String,hintAddress:String?):List<BleCandidate> = scanCandidates(name)
     suspend fun exchange(bytes:ByteArray):ByteArray
     fun disconnect()
 }
@@ -87,6 +90,7 @@ class BleWaterTransport(private val context:Context):WaterTransport {
             }
         }
         val token=synchronized(this) { check(gatt==null) { "GATT already open" }; ++generation }
+        val connected=CompletableDeferred<Unit>()
         val ready=CompletableDeferred<Unit>()
         val callback=object:BluetoothGattCallback() {
             override fun onConnectionStateChange(g:BluetoothGatt,status:Int,newState:Int) = synchronized(this@BleWaterTransport) {
@@ -94,11 +98,16 @@ class BleWaterTransport(private val context:Context):WaterTransport {
                 support.event("connection-state",mapOf("status" to status,"state" to newState))
                 if(status!=BluetoothGatt.GATT_SUCCESS || newState==BluetoothProfile.STATE_DISCONNECTED) {
                     linkLost=true;readyAddress=null
-                    ready.completeExceptionally(IllegalStateException("BLE 连接中断")); exchange?.let { e -> e.ack.completeExceptionally(IllegalStateException("BLE 连接中断")); e.frame.completeExceptionally(IllegalStateException("BLE 连接中断")) }
+                    val lost=IllegalStateException("BLE 连接中断")
+                    connected.completeExceptionally(lost); ready.completeExceptionally(lost)
+                    exchange?.let { e -> e.ack.completeExceptionally(lost); e.frame.completeExceptionally(lost) }
                     return@synchronized
                 }
-                if(newState==BluetoothProfile.STATE_CONNECTED) try { permissions();check(g.discoverServices()) { "无法读取水控服务" } }
+                if(newState==BluetoothProfile.STATE_CONNECTED) {
+                    connected.complete(Unit)
+                    try { permissions();check(g.discoverServices()) { "无法读取水控服务" } }
                     catch(e:Exception) {ready.completeExceptionally(e)}
+                }
             }
             override fun onServicesDiscovered(g:BluetoothGatt,status:Int) = synchronized(this@BleWaterTransport) {
                 if(token!=generation) return@synchronized
@@ -148,7 +157,8 @@ class BleWaterTransport(private val context:Context):WaterTransport {
             gatt=chosen.connectGatt(context,false,callback,BluetoothDevice.TRANSPORT_LE)
         }
         return try {
-            withTimeout(20_000) { ready.await() }
+            withTimeout(12_000) { connected.await() }
+            withTimeout(8_000) { ready.await() }
             synchronized(this){check(token==generation && !linkLost){"BLE 连接中断"};readyAddress=chosen.address}
             support.event("gatt-ready");chosen.address
         } catch(t:Throwable) { support.event("connect-failed");disconnect();throw t }
@@ -156,10 +166,15 @@ class BleWaterTransport(private val context:Context):WaterTransport {
 
     /** Returns with the verified GATT connection open. Sends only the 0xAA identity query. */
     override suspend fun connectVerified(deviceName:String,machineId:String,preferredAddress:String?,onProbe:(String)->Unit):VerifiedWaterTarget =
-        resolveWaterIdentity(machineId,preferredAddress,
-            scan={scanCandidates(deviceName).map{it.address}},
+        connectVerified(deviceName,machineId,preferredAddress,null,onProbe)
+
+    override suspend fun connectVerified(deviceName:String,machineId:String,preferredAddress:String?,hintAddress:String?,onProbe:(String)->Unit):VerifiedWaterTarget {
+        val normalizedHint=normalizeBluetoothAddress(hintAddress)
+        return resolveWaterIdentity(machineId,preferredAddress,
+            scan={scanCandidates(deviceName,normalizedHint).map{it.address}},
             probe={address->connect(deviceName,address);exchange(byteArrayOf(0xAA.toByte()))},
-            disconnect=::disconnect,onProbe=onProbe)
+            disconnect=::disconnect,onProbe=onProbe,hintAddress=normalizedHint)
+    }
 
     @SuppressLint("MissingPermission")
     override suspend fun exchange(bytes:ByteArray):ByteArray {
@@ -197,8 +212,13 @@ class BleWaterTransport(private val context:Context):WaterTransport {
         } catch(t:Throwable) { exchange?.frame?.completeExceptionally(t) }
     }
 
+    private data class ScannedCandidate(val candidate:BleCandidate,val priority:Int)
+
     @SuppressLint("MissingPermission")
-    override suspend fun scanCandidates(name:String):List<BleCandidate> = withContext(Dispatchers.Main) {
+    override suspend fun scanCandidates(name:String):List<BleCandidate> = scanCandidates(name,null)
+
+    @SuppressLint("MissingPermission")
+    override suspend fun scanCandidates(name:String,hintAddress:String?):List<BleCandidate> = withContext(Dispatchers.Main) {
         permissions(scan=true)
         check(adapter.isEnabled) { "请先打开蓝牙" }
         if(Build.VERSION.SDK_INT<31) {
@@ -206,15 +226,27 @@ class BleWaterTransport(private val context:Context):WaterTransport {
             check(lm.isProviderEnabled(LocationManager.GPS_PROVIDER) || lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) { "此系统扫描蓝牙需要开启手机定位服务" }
         }
         val scanner=adapter.bluetoothLeScanner ?: error("BLE 扫描器不可用")
-        val found=ConcurrentHashMap<String,BleCandidate>()
+        val normalizedHint=normalizeBluetoothAddress(hintAddress)
+        val found=ConcurrentHashMap<String,ScannedCandidate>()
         var received=0
         val done=CompletableDeferred<Unit>()
         val cb=object:ScanCallback() {
             private fun collect(result:ScanResult) {
                 received++
                 val cached=runCatching { result.device.name }.getOrNull()
-                if(matchesWaterAdvertisement(name,cached,result.scanRecord?.deviceName))
-                    found[result.device.address]=BleCandidate(result.device.address,name,result.rssi)
+                val advertised=result.scanRecord?.deviceName
+                val hasService=result.scanRecord?.serviceUuids?.any { it.uuid==serviceUuid } == true
+                val address=result.device.address
+                if(matchesWaterAdvertisement(name,cached,advertised,address,normalizedHint,hasService)) {
+                    val rank=when {
+                        normalizedHint!=null && normalizeBluetoothAddress(address)==normalizedHint -> 0
+                        matchesWaterAdvertisement(name,cached,advertised) -> 1
+                        else -> 2
+                    }
+                    val label=advertised?.takeIf(String::isNotBlank) ?: cached?.takeIf(String::isNotBlank) ?: name
+                    val old=found[address]
+                    found[address]=ScannedCandidate(BleCandidate(address,label,result.rssi), if(old!=null) minOf(old.priority,rank) else rank)
+                }
             }
             override fun onScanResult(type:Int,result:ScanResult)=collect(result)
             override fun onBatchScanResults(results:MutableList<ScanResult>)=results.forEach(::collect)
@@ -222,7 +254,7 @@ class BleWaterTransport(private val context:Context):WaterTransport {
         }
         support.event("scan-start")
         scanner.startScan(null,ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),cb)
-        try {withTimeoutOrNull(6_000){done.await()};found.values.sortedByDescending{it.rssi}}
+        try {withTimeoutOrNull(8_000){done.await()};found.values.sortedWith(compareBy<ScannedCandidate>{it.priority}.thenByDescending{it.candidate.rssi}).map{it.candidate}}
         finally {runCatching{scanner.stopScan(cb)};support.event("scan-end",mapOf("packets" to received,"matches" to found.size))}
     }
 

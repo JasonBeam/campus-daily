@@ -79,9 +79,9 @@ class WaterController internal constructor(private val transport:WaterTransport,
 
     private fun persist(s:ShowerSession) { session=s; try { store.save(s) } catch(t:Throwable) { blocked=true; throw IllegalStateException("操作记录无法安全保存，已阻止后续操作",t) }; diagnostics?.record(WaterDiagnostics.Event.SESSION_SAVED,s.stage) }
 
-    suspend fun start(profile:WaterProfile,verifiedAddress:String?=null) = begin(profile,verifiedAddress,false)
-    suspend fun startNext(profile:WaterProfile,verifiedAddress:String?=null) = begin(profile,verifiedAddress,true)
-    private suspend fun begin(profile:WaterProfile,verifiedAddress:String?,retainPrevious:Boolean) = mutex.withLock {
+    suspend fun start(profile:WaterProfile,verifiedAddress:String?=null,hintAddress:String?=null) = begin(profile,verifiedAddress,hintAddress,false)
+    suspend fun startNext(profile:WaterProfile,verifiedAddress:String?=null,hintAddress:String?=null) = begin(profile,verifiedAddress,hintAddress,true)
+    private suspend fun begin(profile:WaterProfile,verifiedAddress:String?,hintAddress:String?,retainPrevious:Boolean) = mutex.withLock {
         check(!blocked) { "操作记录不可读取，请勿重复开水" }
         check(retainPrevious || session==null || session?.stage==ShowerStage.SETTLED) { "已有未确认会话，请先核对水控和校园记录" }
         profile.validate()
@@ -90,7 +90,7 @@ class WaterController internal constructor(private val transport:WaterTransport,
         diagnostics?.record(WaterDiagnostics.Event.START,session?.stage)
         try {
             val remembered=verifiedAddress ?: session?.takeIf { it.machineId.equals(profile.machineId,true) }?.peripheralAddress
-            val target=try { transport.connectVerified(profile.bleName,profile.machineId,remembered) } catch(e:RememberedWaterControllerBusy) {
+            val target=try { transport.connectVerified(profile.bleName,profile.machineId,remembered,hintAddress) } catch(e:RememberedWaterControllerBusy) {
                 if(retainPrevious)session?.takeIf{it.stage!=ShowerStage.SETTLED}?.let{persist(it.copy(waitingForRelease=true))}
                 throw e
             }

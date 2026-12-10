@@ -16,4 +16,11 @@ class RetainedWaterAddressTest {
         assertNull(lookup(student=""));assertNull(lookup(machine=""))
         assertNull(previouslyVerifiedAddress(saved.copy(address=null),"student","school","AABBCCDD","2栋504"))
     }
+    @Test fun serverMacRoundTripsAndRejectsInvalidValues() {
+        val saved=WaterSettings(studentId="student",schoolId="school",machineId="AABBCCDD",bleName="BT19-S",typeId=1,version=1,room="2栋504",serverMac="02:00:00:00:00:01")
+        val restored=WaterSettings.read(saved.json())
+        assertEquals("02:00:00:00:00:01",restored.serverMac)
+        val invalid=WaterSettings.read(saved.json().put("serverMac","not-a-mac"))
+        assertNull(invalid.serverMac)
+    }
 }
