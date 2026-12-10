@@ -190,7 +190,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         require(w.hasPlatform) { "请选择热水接入文件或本人 waterconfig 文件" }
         require(w.secret.length<=256 && w.sid.length<=128 && w.bleName.length<=64)
         // Imported MAC/address is never treated as physically verified.
-        val safe=w.copy(address=null)
+        val safe=w.copy(address=null,serverMac=null)
         if(safe.machineId.isNotBlank()) safe.profile().validate()
         saveSettings(_state.value.campus,safe); _state.update { it.copy(water=safe,dormSetup=DormSetup(),waterInspection=null,message="热水配置已导入，可继续选择自己的宿舍") }
     }
@@ -312,19 +312,26 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         val s=_state.value
         check(s.busy.none { it in setOf("water","order","payment","cancel") } && !s.unresolvedWater)
         val machine=s.dormSetup.selected ?: error("请先选择学校返回的水控")
-        val found=transport.scanCandidates(s.water.bleName)
+        val hintMac=normalizeBluetoothAddress(machine.bleName)
+        val scanned=transport.scanCandidates(s.water.bleName,hintMac).ifEmpty { transport.scanCandidates(s.water.bleName,hintMac) }
+        val found=if(hintMac!=null && scanned.none { normalizeBluetoothAddress(it.address)==hintMac }) {
+            listOf(BleCandidate(hintMac,s.water.bleName,0)) + scanned
+        } else scanned
         fun stillCurrent() = _state.value.campus.sameDormSession(s.campus) && _state.value.water==s.water && _state.value.dormSetup.selected==machine
         check(stillCurrent()){ "宿舍已变化，请重新扫描" }
         _state.update { it.copy(dormSetup=it.dormSetup.copy(candidates=found,verifiedAddress=null,readIdentities=emptyMap(),checkingAddress=null)) }
         require(found.isNotEmpty()) { "未发现水控，请靠近设备、打开蓝牙后重试" }
+        var sawBusy=false
         try {
             for((index,candidate) in found.take(16).withIndex()) {
                 check(stillCurrent()){ "宿舍已变化，请重新扫描" }
                 _state.update{it.copy(dormSetup=it.dormSetup.copy(checkingAddress=candidate.address,checkingIndex=index+1))}
                 val actual=try {
-                    withTimeoutOrNull(12_000) {
+                    withTimeoutOrNull(24_000) {
                         transport.connect(s.water.bleName,candidate.address)
-                        com.beamjason.xiaorichang.core.WaterProtocol.identity(transport.exchange(byteArrayOf(0xAA.toByte())))
+                        val frame=transport.exchange(byteArrayOf(0xAA.toByte()))
+                        if(frame.contentEquals(byteArrayOf(0xA5.toByte()))) { sawBusy=true; null }
+                        else com.beamjason.xiaorichang.core.WaterProtocol.identity(frame)
                     }
                 } catch(e:CancellationException){throw e}
                   catch(_:Exception){null}
@@ -336,7 +343,11 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                     if(matches){notice("已找到本宿舍水控并核对编号");return@action}
                 }
             }
-            notice(if(found.size>16) "附近同名设备较多，请更靠近自己的水控后重试" else "未找到匹配的宿舍水控，请靠近设备后重试")
+            notice(when {
+                found.size>16 -> "附近同名设备较多，请更靠近自己的水控后重试"
+                sawBusy -> "附近有水控正在使用（暂时无法读取编号），请确认本宿舍水控空闲后重试"
+                else -> "未找到匹配的宿舍水控，请靠近设备后重试"
+            })
         } finally {_state.update{it.copy(dormSetup=it.dormSetup.copy(checkingAddress=null,checkingIndex=0))}}
     }
     fun verifyWater(candidate:BleCandidate) = action("verify") {
@@ -348,7 +359,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                 current.water==s.water && current.dormSetup.selected==m && candidate in current.dormSetup.candidates
         }
         try {
-            val actual=withTimeoutOrNull(12_000) {
+            val actual=withTimeoutOrNull(24_000) {
                 transport.connect(s.water.bleName,candidate.address)
                 com.beamjason.xiaorichang.core.WaterProtocol.identity(transport.exchange(byteArrayOf(0xAA.toByte())))
             } ?: error("读取水控编号超时，请靠近设备后重试")
@@ -363,7 +374,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         require(d.path.size==4); val room=d.path[1].name+d.path[3].name
         check(s.water.access==null){"请先更新热水连接"}
         val retained=previouslyVerifiedAddress(s.water,who.studentId,who.schoolId,m.machineId,room)
-        val water=s.water.copy(studentId=who.studentId,schoolId=who.schoolId,machineId=m.machineId,address=d.verifiedAddress ?: retained,room=room)
+        val water=s.water.copy(studentId=who.studentId,schoolId=who.schoolId,machineId=m.machineId,address=d.verifiedAddress ?: retained,room=room,serverMac=normalizeBluetoothAddress(m.bleName))
         water.profile().validate()
         val address=PortalDormAddress.parse(s.campus.portalDormAddress)
         val keepPower=address?.keepsPowerBinding(d.path.map{it.name},s.campus.dorm,s.cache.power?.room)==true
@@ -413,7 +424,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         require(water.configured) { "请先选择宿舍和水控" }
         _state.update{it.copy(waterInspection="正在查找并核对水控编号…")}
         try {
-            val verified=transport.connectVerified(water.bleName,water.machineId,water.address)
+            val verified=transport.connectVerified(water.bleName,water.machineId,water.address,water.serverMac)
             check(com.beamjason.xiaorichang.core.WaterProtocol.identity(verified.identityFrame).equals(water.machineId,true)) { "水控编号不匹配" }
             val current=_state.value
             check(current.water==water && current.campus.sameDormSession(before.campus) && !current.unresolvedWater) { "账号或宿舍已变化，请重新核对" }
@@ -432,8 +443,8 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         if(!finish)verifyShowerBalance(_state.value.campus)
         try {
             if(finish) waterController.finish(w.profile())
-            else if(waterController.session?.stage?.let{it!=ShowerStage.SETTLED}==true)waterController.startNext(w.profile(),w.address)
-            else waterController.start(w.profile(),w.address)
+            else if(waterController.session?.stage?.let{it!=ShowerStage.SETTLED}==true)waterController.startNext(w.profile(),w.address,w.serverMac)
+            else waterController.start(w.profile(),w.address,w.serverMac)
             notice(if(finish) "服务器已确认结算，请同时确认现场已停水" else "水控已确认授权，请按水控上的出水键")
         } finally { _state.update { it.copy(waterSession=waterController.session,pendingWaterHistory=waterController.archivedSessions.size) } }
     }
