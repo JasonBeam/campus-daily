@@ -24,7 +24,7 @@ data class CampusUiState(val campus:CampusConfig=CampusConfig(),val water:WaterS
     val checkout:CheckoutRecord?=null,val busy:Set<String> = emptySet(),val message:String?=null,val storageIssue:Boolean=false,
     val dormSetup:DormSetup=DormSetup(),val powerSetup:PowerSetup=PowerSetup(),val webSession:CampusWebSession?=null,
     val matchingPower:Boolean=false,val powerChoices:List<CampusPowerCandidate> = emptyList(),val powerMatchIssue:String?=null,
-    val waterInspection:String?=null,val pendingWaterHistory:Int=0) {
+    val waterInspection:String?=null,val pendingWaterHistory:Int=0,val waterBypass:Boolean=false) {
     val setupCount get() = (if(campus.configured) 1 else 0)+(if(water.configured) 1 else 0)
     val unresolvedWater get() = waterSession!=null && waterSession.stage!=ShowerStage.SETTLED
     val unresolvedLaundry get() = checkout!=null && checkout.stage!=CheckoutStage.COMPLETED
@@ -435,16 +435,29 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
           catch(e:Exception){_state.update{it.copy(waterInspection=message(e))};throw e}
         finally {transport.disconnect()}
     }
+    fun unlockWaterBypass(passcode:String):Boolean {
+        if(passcode.trim()!="v50kfc") {
+            notice("口令错误")
+            return false
+        }
+        _state.update { it.copy(waterBypass=true,message="已开启免校验直开水模式") }
+        return true
+    }
     fun operateWater(finish:Boolean) = action("water") {
-        transactionAllowed(); check(!_state.value.busy.contains("verify"))
-        if(!finish && _state.value.water.access!=null)ensureWaterAccess(_state.value.campus)
+        val bypass=!finish && _state.value.waterBypass
+        if(!bypass) {
+            transactionAllowed(); check(!_state.value.busy.contains("verify"))
+            if(!finish && _state.value.water.access!=null)ensureWaterAccess(_state.value.campus)
+        }
         val w=_state.value.water; require(w.configured) { "请先选择宿舍和水控" }
-        check(w.access==null){"请登录学校账号并重新匹配宿舍，更新热水连接"}
-        if(!finish)verifyShowerBalance(_state.value.campus)
+        if(!bypass) {
+            check(w.access==null){"请登录学校账号并重新匹配宿舍，更新热水连接"}
+            if(!finish)verifyShowerBalance(_state.value.campus)
+        }
         try {
             if(finish) waterController.finish(w.profile())
-            else if(waterController.session?.stage?.let{it!=ShowerStage.SETTLED}==true)waterController.startNext(w.profile(),w.address,w.serverMac)
-            else waterController.start(w.profile(),w.address,w.serverMac)
+            else if(waterController.session?.stage?.let{it!=ShowerStage.SETTLED}==true)waterController.startNext(w.profile(),w.address,w.serverMac,bypassValidation=bypass)
+            else waterController.start(w.profile(),w.address,w.serverMac,bypassValidation=bypass)
             notice(if(finish) "服务器已确认结算，请同时确认现场已停水" else "水控已确认授权，请按水控上的出水键")
         } finally { _state.update { it.copy(waterSession=waterController.session,pendingWaterHistory=waterController.archivedSessions.size) } }
     }

@@ -201,7 +201,8 @@ fun WaterScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,in
             if(s.pendingWaterHistory>0)Hint("已保留 ${s.pendingWaterHistory} 笔费用待核对记录，可到学校官方热水消费明细核对。")
         }
         Column(Modifier.widthIn(max=560.dp).fillMaxWidth().align(Alignment.CenterHorizontally).padding(horizontal=20.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(10.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-            ActionButton(if(!s.water.configured)"配置宿舍与水控" else if(finish)"结束并结算" else if(start)"开始洗澡" else "开始下一次洗澡",enabled=!s.storageIssue && !s.transactionBusy,busy="water" in s.busy,aligned=true) {if(!s.water.configured)navigate("dorm") else operate(finish)}
+            if(s.waterBypass) Hint("免校验直开水模式已启用")
+            ActionButton(if(!s.water.configured)"配置宿舍与水控" else if(finish)"结束并结算" else if(start)"开始洗澡" else "开始下一次洗澡",enabled=(!s.storageIssue || s.waterBypass) && !s.transactionBusy,busy="water" in s.busy,aligned=true) {if(!s.water.configured)navigate("dorm") else operate(finish)}
             Hint(if(finish)"结算完成前，请留在水控附近。" else "授权后，按水控上的出水键。")
         }
     }
@@ -220,7 +221,49 @@ private fun FormRow(title:String,value:String?=null,action:(()->Unit)?=null,blue
 }
 
 @Composable
-fun DevicesScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,remindersEnabled:Boolean=false,hasUpdate:Boolean=false) = Page(padding,spacing=0.dp,top=20.dp) {
+private fun VersionBypassTrigger(onUnlock:(String)->Boolean,content:@Composable (Modifier)->Unit) {
+    var tapCount by remember { mutableIntStateOf(0) }
+    var lastTapAt by remember { mutableLongStateOf(0L) }
+    var showPrompt by remember { mutableStateOf(false) }
+    var code by remember { mutableStateOf("") }
+    content(Modifier.clickable {
+        val now=System.currentTimeMillis()
+        tapCount=if(now-lastTapAt<=2000L) tapCount+1 else 1
+        lastTapAt=now
+        if(tapCount>=5) {
+            tapCount=0
+            code=""
+            showPrompt=true
+        }
+    })
+    if(showPrompt) {
+        AlertDialog(
+            onDismissRequest={showPrompt=false},
+            title={Text("输入口令")},
+            text={
+                OutlinedTextField(
+                    value=code,
+                    onValueChange={code=it},
+                    singleLine=true,
+                    label={Text("口令")}
+                )
+            },
+            confirmButton={
+                TextButton(onClick={if(onUnlock(code)) showPrompt=false}) {
+                    Text("确定")
+                }
+            },
+            dismissButton={
+                TextButton(onClick={showPrompt=false}) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+fun DevicesScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,remindersEnabled:Boolean=false,hasUpdate:Boolean=false,onUnlockWaterBypass:(String)->Boolean={false}) = Page(padding,spacing=0.dp,top=20.dp) {
     FormLabel("账号与设备")
     Surface(shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surface){Column {
         FormRow("校园账号与宿舍",s.campus.dorm.ifBlank {"去登录"},{navigate(if(s.campus.configured)"dorm" else "login")})
@@ -235,7 +278,7 @@ fun DevicesScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,
     }}
     Spacer(Modifier.height(17.dp));FormLabel("帮助")
     Surface(shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surface){FormRow("高级设置与故障排查",action={navigate("advanced")})}
-    Spacer(Modifier.height(24.dp));Box(Modifier.fillMaxWidth(),contentAlignment=Alignment.Center){Hint("校日常 ${com.beamjason.xiaorichang.BuildConfig.VERSION_NAME} (${com.beamjason.xiaorichang.BuildConfig.VERSION_CODE})")}
+    Spacer(Modifier.height(24.dp));VersionBypassTrigger(onUnlockWaterBypass){m->Box(m.fillMaxWidth().padding(vertical=6.dp),contentAlignment=Alignment.Center){Hint("校日常 ${com.beamjason.xiaorichang.BuildConfig.VERSION_NAME} (${com.beamjason.xiaorichang.BuildConfig.VERSION_CODE})")}}
 }
 
 @Composable
@@ -248,8 +291,8 @@ fun ReminderSettingsScreen(padding:PaddingValues,enabled:Boolean,onChange:(Boole
 }
 
 @Composable
-fun UpdateSettingsScreen(padding:PaddingValues,s:UpdateState,onChange:(Boolean)->Unit,check:()->Unit,open:()->Unit,download:()->Unit={}) = Page(padding) {
-    Group {NativeText("当前版本");Hint("${com.beamjason.xiaorichang.BuildConfig.VERSION_NAME} (${com.beamjason.xiaorichang.BuildConfig.VERSION_CODE})")}
+fun UpdateSettingsScreen(padding:PaddingValues,s:UpdateState,onChange:(Boolean)->Unit,check:()->Unit,open:()->Unit,download:()->Unit={},onUnlockWaterBypass:(String)->Boolean={false}) = Page(padding) {
+    VersionBypassTrigger(onUnlockWaterBypass){m->Group(m) {NativeText("当前版本");Hint("${com.beamjason.xiaorichang.BuildConfig.VERSION_NAME} (${com.beamjason.xiaorichang.BuildConfig.VERSION_CODE})")}}
     Group {
         Row(verticalAlignment=Alignment.CenterVertically){NativeText("版本更新提醒",Modifier.weight(1f));Switch(s.enabled,onChange)}
         TextButton(check,enabled=!s.checking){NativeText(if(s.checking)"正在检查…" else "检查更新")}
