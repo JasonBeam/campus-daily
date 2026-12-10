@@ -79,45 +79,42 @@ class WaterController internal constructor(private val transport:WaterTransport,
 
     private fun persist(s:ShowerSession) { session=s; try { store.save(s) } catch(t:Throwable) { blocked=true; throw IllegalStateException("操作记录无法安全保存，已阻止后续操作",t) }; diagnostics?.record(WaterDiagnostics.Event.SESSION_SAVED,s.stage) }
 
-    suspend fun start(profile:WaterProfile,verifiedAddress:String?=null,hintAddress:String?=null,bypassValidation:Boolean=false) = begin(profile,verifiedAddress,hintAddress,false,bypassValidation)
-    suspend fun startNext(profile:WaterProfile,verifiedAddress:String?=null,hintAddress:String?=null,bypassValidation:Boolean=false) = begin(profile,verifiedAddress,hintAddress,true,bypassValidation)
-    private suspend fun begin(profile:WaterProfile,verifiedAddress:String?,hintAddress:String?,retainPrevious:Boolean,bypassValidation:Boolean=false) = mutex.withLock {
-        if(!bypassValidation) {
-            check(!blocked) { "操作记录不可读取，请勿重复开水" }
-            check(retainPrevious || session==null || session?.stage==ShowerStage.SETTLED) { "已有未确认会话，请先核对水控和校园记录" }
-        }
+    suspend fun start(profile:WaterProfile,verifiedAddress:String?=null,hintAddress:String?=null) = begin(profile,verifiedAddress,hintAddress,false)
+    suspend fun startNext(profile:WaterProfile,verifiedAddress:String?=null,hintAddress:String?=null) = begin(profile,verifiedAddress,hintAddress,true)
+    private suspend fun begin(profile:WaterProfile,verifiedAddress:String?,hintAddress:String?,retainPrevious:Boolean) = mutex.withLock {
+        check(!blocked) { "操作记录不可读取，请勿重复开水" }
+        check(retainPrevious || session==null || session?.stage==ShowerStage.SETTLED) { "已有未确认会话，请先核对水控和校园记录" }
         profile.validate()
-        if(!bypassValidation && retainPrevious && session?.stage!=ShowerStage.SETTLED)session?.let{check(it.machineId==profile.machineId.uppercase()){"水控配置与上一笔记录不匹配"}}
+        if(retainPrevious && session?.stage!=ShowerStage.SETTLED)session?.let{check(it.machineId==profile.machineId.uppercase()){"水控配置与上一笔记录不匹配"}}
         var retainConnection=false
         diagnostics?.record(WaterDiagnostics.Event.START,session?.stage)
         try {
             val remembered=verifiedAddress ?: session?.takeIf { it.machineId.equals(profile.machineId,true) }?.peripheralAddress
             val target=try { transport.connectVerified(profile.bleName,profile.machineId,remembered,hintAddress) } catch(e:RememberedWaterControllerBusy) {
-                if(retainPrevious)session?.takeIf{it.stage!=ShowerStage.SETTLED}?.let{if(bypassValidation) runCatching{persist(it.copy(waitingForRelease=true))} else persist(it.copy(waitingForRelease=true))}
+                if(retainPrevious)session?.takeIf{it.stage!=ShowerStage.SETTLED}?.let{persist(it.copy(waitingForRelease=true))}
                 throw e
             }
-            if(!bypassValidation && target.identityFrame.contentEquals(byteArrayOf(0xA5.toByte()))) {
+            if(target.identityFrame.contentEquals(byteArrayOf(0xA5.toByte()))) {
                 if(retainPrevious)session?.takeIf{it.stage!=ShowerStage.SETTLED}?.let{persist(it.copy(waitingForRelease=true))}
                 error("水控当前仍在使用中，已断开连接，请稍后手动重试")
             }
-            val machine=if(bypassValidation) runCatching{WaterProtocol.identity(target.identityFrame)}.getOrElse{profile.machineId.uppercase()}
-                else WaterProtocol.identity(target.identityFrame)
-            if(!bypassValidation) check(machine==profile.machineId.uppercase()) { "水控编号不匹配，已停止" }
+            val machine=WaterProtocol.identity(target.identityFrame)
+            check(machine==profile.machineId.uppercase()) { "水控编号不匹配，已停止" }
             currentCoroutineContext().ensureActive()
             if(retainPrevious)session?.takeIf{it.stage!=ShowerStage.SETTLED}?.let{old->
-                try{store.archive(old)}catch(t:Throwable){if(!bypassValidation){blocked=true;throw IllegalStateException("上一笔用水记录未能安全保留",t)}}
+                try{store.archive(old)}catch(t:Throwable){blocked=true;throw IllegalStateException("上一笔用水记录未能安全保留",t)}
                 if(old !in archivedSessions)archivedSessions=archivedSessions+old
             }
-            var current=ShowerSession(ShowerStage.AUTHORIZATION_PENDING,machine,target.address); if(bypassValidation) runCatching{persist(current)} else persist(current)
+            var current=ShowerSession(ShowerStage.AUTHORIZATION_PENDING,machine,target.address); persist(current)
             val auth=provider.authorize(profile,target.identityFrame)
-            if(!bypassValidation) check(auth.machineId.equals(machine,true)) { "服务器授权的设备编号不匹配" }
+            check(auth.machineId.equals(machine,true)) { "服务器授权的设备编号不匹配" }
             check(auth.payload.size==15); WaterProtocol.closeCommand(auth.authorizationId)
-            current=current.copy(stage=ShowerStage.AUTHORIZATION_ISSUED,authorizationId=auth.authorizationId); if(bypassValidation) runCatching{persist(current)} else persist(current)
-            current=current.copy(stage=ShowerStage.AUTHORIZATION_WRITE_PENDING); if(bypassValidation) runCatching{persist(current)} else persist(current)
+            current=current.copy(stage=ShowerStage.AUTHORIZATION_ISSUED,authorizationId=auth.authorizationId); persist(current)
+            current=current.copy(stage=ShowerStage.AUTHORIZATION_WRITE_PENDING); persist(current)
             val ack=transport.exchange(auth.payload)
             diagnostics?.record(WaterDiagnostics.Event.AUTHORIZATION_REPLY,frame=ack)
-            if(!bypassValidation) check(ack.size==9 && ack[0]==0xAA.toByte()) { "水控未确认授权写入" }
-            if(bypassValidation) runCatching{persist(current.copy(stage=ShowerStage.ACTIVE))} else persist(current.copy(stage=ShowerStage.ACTIVE))
+            check(ack.size==9 && ack[0]==0xAA.toByte()) { "水控未确认授权写入" }
+            persist(current.copy(stage=ShowerStage.ACTIVE))
             retainConnection=true
         } catch(t:Throwable) {diagnostics?.record(WaterDiagnostics.Event.FAILED,session?.stage);throw t}
           finally { if(!retainConnection)transport.disconnect() }

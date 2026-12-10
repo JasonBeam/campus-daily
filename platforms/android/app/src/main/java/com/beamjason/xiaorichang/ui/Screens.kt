@@ -1,7 +1,10 @@
 package com.beamjason.xiaorichang.ui
 
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -20,9 +23,13 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
@@ -201,8 +208,7 @@ fun WaterScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,in
             if(s.pendingWaterHistory>0)Hint("已保留 ${s.pendingWaterHistory} 笔费用待核对记录，可到学校官方热水消费明细核对。")
         }
         Column(Modifier.widthIn(max=560.dp).fillMaxWidth().align(Alignment.CenterHorizontally).padding(horizontal=20.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(10.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-            if(s.waterBypass) Hint("免校验直开水模式已启用")
-            ActionButton(if(!s.water.configured)"配置宿舍与水控" else if(finish)"结束并结算" else if(start)"开始洗澡" else "开始下一次洗澡",enabled=(!s.storageIssue || s.waterBypass) && !s.transactionBusy,busy="water" in s.busy,aligned=true) {if(!s.water.configured)navigate("dorm") else operate(finish)}
+            ActionButton(if(!s.water.configured)"配置宿舍与水控" else if(finish)"结束并结算" else if(start)"开始洗澡" else "开始下一次洗澡",enabled=!s.storageIssue && !s.transactionBusy,busy="water" in s.busy,aligned=true) {if(!s.water.configured)navigate("dorm") else operate(finish)}
             Hint(if(finish)"结算完成前，请留在水控附近。" else "授权后，按水控上的出水键。")
         }
     }
@@ -221,64 +227,107 @@ private fun FormRow(title:String,value:String?=null,action:(()->Unit)?=null,blue
 }
 
 @Composable
-private fun VersionBypassTrigger(onUnlock:(String)->Boolean,content:@Composable (Modifier)->Unit) {
-    var tapCount by remember { mutableIntStateOf(0) }
-    var lastTapAt by remember { mutableLongStateOf(0L) }
-    var showPrompt by remember { mutableStateOf(false) }
-    var code by remember { mutableStateOf("") }
-    content(Modifier.clickable {
-        val now=System.currentTimeMillis()
-        tapCount=if(now-lastTapAt<=2000L) tapCount+1 else 1
-        lastTapAt=now
-        if(tapCount>=5) {
-            tapCount=0
-            code=""
-            showPrompt=true
-        }
-    })
-    if(showPrompt) {
-        AlertDialog(
-            onDismissRequest={showPrompt=false},
-            title={Text("输入口令")},
-            text={
-                OutlinedTextField(
-                    value=code,
-                    onValueChange={code=it},
-                    singleLine=true,
-                    label={Text("口令")}
-                )
-            },
-            confirmButton={
-                TextButton(onClick={if(onUnlock(code)) showPrompt=false}) {
-                    Text("确定")
-                }
-            },
-            dismissButton={
-                TextButton(onClick={showPrompt=false}) {
-                    Text("取消")
-                }
+private fun DebtShowerUnlockDialog(open:Boolean,code:String,onCodeChange:(String)->Unit,onDismiss:()->Unit,onConfirm:()->Unit) {
+    if(!open)return
+    AlertDialog(
+        onDismissRequest=onDismiss,
+        title={NativeText("输入口令")},
+        text={
+            OutlinedTextField(
+                value=code,
+                onValueChange=onCodeChange,
+                singleLine=true,
+                label={NativeText("口令")},
+                keyboardOptions=KeyboardOptions(capitalization=KeyboardCapitalization.Characters,autoCorrectEnabled=false,keyboardType=KeyboardType.Ascii)
+            )
+        },
+        confirmButton={TextButton(onClick=onConfirm) {NativeText("确定")}},
+        dismissButton={TextButton(onClick=onDismiss) {NativeText("取消")}}
+    )
+}
+
+@Composable
+private fun DebtShowerSectionCard(allowsDebt:Boolean,turnOffUnstored:Boolean,onSetAllowsDebt:(Boolean)->Unit,rounded:Boolean) {
+    val noticeColor=if(isSystemInDarkTheme()) Color(0xFFFF9F0A) else Color(0xFFB25000)
+    if(rounded) {
+        Spacer(Modifier.height(17.dp))
+        Surface(shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surface) {
+            Row(Modifier.fillMaxWidth().heightIn(min=52.dp).padding(horizontal=20.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                NativeText("允许欠费洗澡",Modifier.weight(1f),style=MaterialTheme.typography.bodyLarge)
+                Switch(allowsDebt,onSetAllowsDebt)
             }
-        )
+        }
+        Column(Modifier.fillMaxWidth().padding(horizontal=20.dp,vertical=8.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+            if(turnOffUnstored) {
+                NativeText("已关闭，但未能保存；重新打开 App 后可能恢复开启，请重试",style=MaterialTheme.typography.bodySmall,color=noticeColor)
+                TextButton(onClick={onSetAllowsDebt(false)},contentPadding=PaddingValues(0.dp)) {NativeText("重试")}
+            } else {
+                Hint("校园卡余额为负时仍可开始洗澡；欠费需后续充值补足；仅对本机有效")
+            }
+        }
+    } else {
+        Group {
+            Row(verticalAlignment=Alignment.CenterVertically) {
+                NativeText("允许欠费洗澡",Modifier.weight(1f))
+                Switch(allowsDebt,onSetAllowsDebt)
+            }
+            if(turnOffUnstored) {
+                NativeText("已关闭，但未能保存；重新打开 App 后可能恢复开启，请重试",style=MaterialTheme.typography.bodySmall,color=noticeColor)
+                TextButton(onClick={onSetAllowsDebt(false)},contentPadding=PaddingValues(0.dp)) {NativeText("重试")}
+            } else {
+                Hint("校园卡余额为负时仍可开始洗澡；欠费需后续充值补足；仅对本机有效")
+            }
+        }
     }
 }
 
 @Composable
-fun DevicesScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,remindersEnabled:Boolean=false,hasUpdate:Boolean=false,onUnlockWaterBypass:(String)->Boolean={false}) = Page(padding,spacing=0.dp,top=20.dp) {
-    FormLabel("账号与设备")
-    Surface(shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surface){Column {
-        FormRow("校园账号与宿舍",s.campus.dorm.ifBlank {"去登录"},{navigate(if(s.campus.configured)"dorm" else "login")})
-        HorizontalDivider(Modifier.padding(horizontal=20.dp));FormRow("常用洗衣机",if(s.account!=null)"${s.washers.size} 台" else "去设置",{navigate(if(s.account==null)"laundryLogin" else "washerSetup")})
-        HorizontalDivider(Modifier.padding(horizontal=20.dp));FormRow("设置向导",action={navigate("setup")})
-    }}
-    Spacer(Modifier.height(17.dp));FormLabel("日常使用")
-    Surface(shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surface){Column {
-        FormRow("洗衣提醒",if(remindersEnabled)"已开启" else "已关闭",{navigate("reminders")})
-        HorizontalDivider(Modifier.padding(horizontal=20.dp));FormRow("版本与更新",if(hasUpdate)"有新版本" else "",{navigate("updates")})
-        HorizontalDivider(Modifier.padding(horizontal=20.dp));FormRow("快捷使用",action={navigate("usage")})
-    }}
-    Spacer(Modifier.height(17.dp));FormLabel("帮助")
-    Surface(shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surface){FormRow("高级设置与故障排查",action={navigate("advanced")})}
-    Spacer(Modifier.height(24.dp));VersionBypassTrigger(onUnlockWaterBypass){m->Box(m.fillMaxWidth().padding(vertical=6.dp),contentAlignment=Alignment.Center){Hint("校日常 ${com.beamjason.xiaorichang.BuildConfig.VERSION_NAME} (${com.beamjason.xiaorichang.BuildConfig.VERSION_CODE})")}}
+fun DevicesScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,remindersEnabled:Boolean=false,hasUpdate:Boolean=false,onUnlockDebtShower:(String)->Boolean={false},onSetAllowsDebtShower:(Boolean)->Unit={}) {
+    val visit=remember { DebtShowerVisit() }
+    val haptic=LocalHapticFeedback.current
+    var rowShown by remember { mutableStateOf(s.allowsDebtShower || s.debtShowerTurnOffUnstored) }
+    var asking by remember { mutableStateOf(false) }
+    var code by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) { visit.appeared(s.allowsDebtShower,s.debtShowerTurnOffUnstored); rowShown=visit.shows(s.debtShowerTurnOffUnstored) }
+    LaunchedEffect(s.allowsDebtShower,s.debtShowerTurnOffUnstored) { visit.changed(s.allowsDebtShower); rowShown=visit.shows(s.debtShowerTurnOffUnstored) }
+    Page(padding,spacing=0.dp,top=20.dp) {
+        FormLabel("账号与设备")
+        Surface(shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surface){Column {
+            FormRow("校园账号与宿舍",s.campus.dorm.ifBlank {"去登录"},{navigate(if(s.campus.configured)"dorm" else "login")})
+            HorizontalDivider(Modifier.padding(horizontal=20.dp));FormRow("常用洗衣机",if(s.account!=null)"${s.washers.size} 台" else "去设置",{navigate(if(s.account==null)"laundryLogin" else "washerSetup")})
+            HorizontalDivider(Modifier.padding(horizontal=20.dp));FormRow("设置向导",action={navigate("setup")})
+        }}
+        Spacer(Modifier.height(17.dp));FormLabel("日常使用")
+        Surface(shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surface){Column {
+            FormRow("洗衣提醒",if(remindersEnabled)"已开启" else "已关闭",{navigate("reminders")})
+            HorizontalDivider(Modifier.padding(horizontal=20.dp));FormRow("版本与更新",if(hasUpdate)"有新版本" else "",{navigate("updates")})
+            HorizontalDivider(Modifier.padding(horizontal=20.dp));FormRow("快捷使用",action={navigate("usage")})
+        }}
+        Spacer(Modifier.height(17.dp));FormLabel("帮助")
+        Surface(shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surface){FormRow("高级设置与故障排查",action={navigate("advanced")})}
+        if(rowShown) DebtShowerSectionCard(s.allowsDebtShower,s.debtShowerTurnOffUnstored,onSetAllowsDebtShower,rounded=true)
+        Spacer(Modifier.height(24.dp))
+        val tapSource=remember { MutableInteractionSource() }
+        Box(Modifier.fillMaxWidth().clickable(interactionSource=tapSource,indication=null) {
+            if(visit.tapVersion(SystemClock.elapsedRealtime(),on=s.allowsDebtShower)) { code=""; asking=true }
+        }.padding(vertical=6.dp),contentAlignment=Alignment.Center) {
+            Hint("校日常 ${com.beamjason.xiaorichang.BuildConfig.VERSION_NAME} (${com.beamjason.xiaorichang.BuildConfig.VERSION_CODE})")
+        }
+    }
+    DebtShowerUnlockDialog(
+        open=asking,
+        code=code,
+        onCodeChange={code=it},
+        onDismiss={code=""; visit.dismiss(); asking=false},
+        onConfirm={
+            val unlocked=onUnlockDebtShower(code)
+            code=""
+            visit.confirmed(unlocked)
+            asking=visit.asking
+            rowShown=visit.shows(s.debtShowerTurnOffUnstored)
+            if(unlocked)haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+    )
 }
 
 @Composable
@@ -291,16 +340,43 @@ fun ReminderSettingsScreen(padding:PaddingValues,enabled:Boolean,onChange:(Boole
 }
 
 @Composable
-fun UpdateSettingsScreen(padding:PaddingValues,s:UpdateState,onChange:(Boolean)->Unit,check:()->Unit,open:()->Unit,download:()->Unit={},onUnlockWaterBypass:(String)->Boolean={false}) = Page(padding) {
-    VersionBypassTrigger(onUnlockWaterBypass){m->Group(m) {NativeText("当前版本");Hint("${com.beamjason.xiaorichang.BuildConfig.VERSION_NAME} (${com.beamjason.xiaorichang.BuildConfig.VERSION_CODE})")}}
-    Group {
-        Row(verticalAlignment=Alignment.CenterVertically){NativeText("版本更新提醒",Modifier.weight(1f));Switch(s.enabled,onChange)}
-        TextButton(check,enabled=!s.checking){NativeText(if(s.checking)"正在检查…" else "检查更新")}
-        if(s.message!="仅检查 GitHub 正式版，不会自动安装。")Hint(s.message)
-        if(s.url!=null)TextButton(open){NativeText("查看更新说明与安装包")}
-        if(s.failed)TextButton(download){NativeText("直接打开下载页")}
-        Hint("仅检查 GitHub 正式版，不会自动安装。")
+fun UpdateSettingsScreen(padding:PaddingValues,s:UpdateState,onChange:(Boolean)->Unit,check:()->Unit,open:()->Unit,download:()->Unit={},allowsDebtShower:Boolean=false,debtTurnOffUnstored:Boolean=false,onUnlockDebtShower:(String)->Boolean={false},onSetAllowsDebtShower:(Boolean)->Unit={}) {
+    val visit=remember { DebtShowerVisit() }
+    val haptic=LocalHapticFeedback.current
+    var rowShown by remember { mutableStateOf(allowsDebtShower || debtTurnOffUnstored) }
+    var asking by remember { mutableStateOf(false) }
+    var code by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) { visit.appeared(allowsDebtShower,debtTurnOffUnstored); rowShown=visit.shows(debtTurnOffUnstored) }
+    LaunchedEffect(allowsDebtShower,debtTurnOffUnstored) { visit.changed(allowsDebtShower); rowShown=visit.shows(debtTurnOffUnstored) }
+    Page(padding) {
+        val tapSource=remember { MutableInteractionSource() }
+        Group(Modifier.clickable(interactionSource=tapSource,indication=null) {
+            if(visit.tapVersion(SystemClock.elapsedRealtime(),on=allowsDebtShower)) { code=""; asking=true }
+        }) {NativeText("当前版本");Hint("${com.beamjason.xiaorichang.BuildConfig.VERSION_NAME} (${com.beamjason.xiaorichang.BuildConfig.VERSION_CODE})")}
+        if(rowShown) DebtShowerSectionCard(allowsDebtShower,debtTurnOffUnstored,onSetAllowsDebtShower,rounded=false)
+        Group {
+            Row(verticalAlignment=Alignment.CenterVertically){NativeText("版本更新提醒",Modifier.weight(1f));Switch(s.enabled,onChange)}
+            TextButton(check,enabled=!s.checking){NativeText(if(s.checking)"正在检查…" else "检查更新")}
+            if(s.message!="仅检查 GitHub 正式版，不会自动安装。")Hint(s.message)
+            if(s.url!=null)TextButton(open){NativeText("查看更新说明与安装包")}
+            if(s.failed)TextButton(download){NativeText("直接打开下载页")}
+            Hint("仅检查 GitHub 正式版，不会自动安装。")
+        }
     }
+    DebtShowerUnlockDialog(
+        open=asking,
+        code=code,
+        onCodeChange={code=it},
+        onDismiss={code=""; visit.dismiss(); asking=false},
+        onConfirm={
+            val unlocked=onUnlockDebtShower(code)
+            code=""
+            visit.confirmed(unlocked)
+            asking=visit.asking
+            rowShown=visit.shows(debtTurnOffUnstored)
+            if(unlocked)haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+    )
 }
 
 @Composable

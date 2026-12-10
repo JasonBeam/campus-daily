@@ -21,4 +21,10 @@ class ShowerBalanceGateTest {
         val failure=runCatching { ShowerBalanceGate.requirePositive("not-a-balance") }.exceptionOrNull()
         assertEquals("校园卡余额格式异常，请重新查询后再开始洗澡",failure?.message)
     }
+
+    @Test fun debtOverrideAllowsZeroNegativeAndUnreadableBalances() {
+        for(value in listOf("0","0.00","-0.01","-12.34","not-a-balance")) {
+            ShowerBalanceGate.requirePositive(value,allowsDebt=true)
+        }
+    }
 }

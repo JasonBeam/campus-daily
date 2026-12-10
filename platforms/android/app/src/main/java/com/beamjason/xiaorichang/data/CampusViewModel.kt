@@ -24,7 +24,7 @@ data class CampusUiState(val campus:CampusConfig=CampusConfig(),val water:WaterS
     val checkout:CheckoutRecord?=null,val busy:Set<String> = emptySet(),val message:String?=null,val storageIssue:Boolean=false,
     val dormSetup:DormSetup=DormSetup(),val powerSetup:PowerSetup=PowerSetup(),val webSession:CampusWebSession?=null,
     val matchingPower:Boolean=false,val powerChoices:List<CampusPowerCandidate> = emptyList(),val powerMatchIssue:String?=null,
-    val waterInspection:String?=null,val pendingWaterHistory:Int=0,val waterBypass:Boolean=false) {
+    val waterInspection:String?=null,val pendingWaterHistory:Int=0,val allowsDebtShower:Boolean=false,val debtShowerTurnOffUnstored:Boolean=false) {
     val setupCount get() = (if(campus.configured) 1 else 0)+(if(water.configured) 1 else 0)
     val unresolvedWater get() = waterSession!=null && waterSession.stage!=ShowerStage.SETTLED
     val unresolvedLaundry get() = checkout!=null && checkout.stage!=CheckoutStage.COMPLETED
@@ -43,6 +43,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
     private val laundryApi=UjingClient()
     private val transport=suppliedWaterTransport ?: BleWaterTransport(application)
     private val waterController=WaterController(application,transport)
+    private val debtOverride=ShowerStartOverrideController(SecureShowerOverrideStore(secure))
     private var startupError=false
     private fun read(key:String):JSONObject? = try { secure.get(key)?.let { JSONObject(it.toString(Charsets.UTF_8)) } }
         catch(_:Exception) { startupError=true; null }
@@ -108,6 +109,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         if(campus.buildingId.isBlank() || campus.meterId.isNotBlank() && cache.power?.id!=campus.meterId)cache=cache.copy(power=null,powerAt=0)
         return CampusUiState(campus,water,account,washers,read("ujing.selection")?.text("id") ?: washers.firstOrNull()?.id,
             cache=cache,waterSession=waterController.session,checkout=checkoutController?.record,pendingWaterHistory=waterController.archivedSessions.size,
+            allowsDebtShower=debtOverride.isOn,debtShowerTurnOffUnstored=debtOverride.turnOffUnstored,
             storageIssue=startupError || waterController.blocked,
             message=if(startupError || waterController.blocked) "本机加密记录读取失败，请保留 App 数据并联系开发者核对，暂不可进行交易" else null)
     }
@@ -435,29 +437,26 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
           catch(e:Exception){_state.update{it.copy(waterInspection=message(e))};throw e}
         finally {transport.disconnect()}
     }
-    fun unlockWaterBypass(passcode:String):Boolean {
-        if(passcode.trim()!="v50kfc") {
-            notice("口令错误")
-            return false
-        }
-        _state.update { it.copy(waterBypass=true,message="已开启免校验直开水模式") }
-        return true
+    fun unlockDebtShower(passcode:String):Boolean {
+        val unlocked=debtOverride.tryUnlock(passcode)
+        _state.update { it.copy(allowsDebtShower=debtOverride.isOn,debtShowerTurnOffUnstored=debtOverride.turnOffUnstored) }
+        return unlocked
+    }
+    fun setAllowsDebtShower(enabled:Boolean):Boolean {
+        val stored=debtOverride.set(enabled)
+        _state.update { it.copy(allowsDebtShower=debtOverride.isOn,debtShowerTurnOffUnstored=debtOverride.turnOffUnstored) }
+        return stored
     }
     fun operateWater(finish:Boolean) = action("water") {
-        val bypass=!finish && _state.value.waterBypass
-        if(!bypass) {
-            transactionAllowed(); check(!_state.value.busy.contains("verify"))
-            if(!finish && _state.value.water.access!=null)ensureWaterAccess(_state.value.campus)
-        }
+        transactionAllowed(); check(!_state.value.busy.contains("verify"))
+        if(!finish && _state.value.water.access!=null)ensureWaterAccess(_state.value.campus)
         val w=_state.value.water; require(w.configured) { "请先选择宿舍和水控" }
-        if(!bypass) {
-            check(w.access==null){"请登录学校账号并重新匹配宿舍，更新热水连接"}
-            if(!finish)verifyShowerBalance(_state.value.campus)
-        }
+        check(w.access==null){"请登录学校账号并重新匹配宿舍，更新热水连接"}
+        if(!finish && !_state.value.allowsDebtShower)verifyShowerBalance(_state.value.campus)
         try {
             if(finish) waterController.finish(w.profile())
-            else if(waterController.session?.stage?.let{it!=ShowerStage.SETTLED}==true)waterController.startNext(w.profile(),w.address,w.serverMac,bypassValidation=bypass)
-            else waterController.start(w.profile(),w.address,w.serverMac,bypassValidation=bypass)
+            else if(waterController.session?.stage?.let{it!=ShowerStage.SETTLED}==true)waterController.startNext(w.profile(),w.address,w.serverMac)
+            else waterController.start(w.profile(),w.address,w.serverMac)
             notice(if(finish) "服务器已确认结算，请同时确认现场已停水" else "水控已确认授权，请按水控上的出水键")
         } finally { _state.update { it.copy(waterSession=waterController.session,pendingWaterHistory=waterController.archivedSessions.size) } }
     }
