@@ -200,10 +200,26 @@ class CardRecordsStatsTest {
         assertEquals(2, SpendStats.dividedRounding(3, 2))
         assertEquals(-2, SpendStats.dividedRounding(-3, 2))
         assertEquals(143, SpendStats.dividedRounding(1000, 7))
+        assertEquals(214_285_714, SpendStats.dividedRounding(1_500_000_000, 7))
+        assertEquals(214_285_715, SpendStats.dividedRounding(1_500_000_002, 7))
         assertEquals(6, parseYuanToFen(".06"))
         assertEquals(1250, parseYuanToFen("+12.50"))
         assertEquals(180, parseYuanToFen("1.800"))
         assertEquals(-150, parseYuanToFen("-1.5"))
+    }
+
+    @Test fun resolveActiveCardIdIgnoresJsonNullFields() = runBlocking {
+        val client = CampusClient { path, _ ->
+            assertEquals("/ykt-mini/api/customer/getSysBindCustInfo", path)
+            JSONArray().put(
+                JSONObject()
+                    .put("custid", "c_live")
+                    .put("custunionid", JSONObject.NULL)
+                    .put("syscustid", JSONObject.NULL)
+            )
+        }
+        val cfg = CampusConfig(syscustid = "sys1", token = "tok", areaCode = "1001", custid = "c_old", cardUnionId = "null")
+        assertEquals("c_live", client.resolveActiveCardId(cfg))
     }
 
     // --- 5. CampusClient.cardRecords 解析与边界校验 ---

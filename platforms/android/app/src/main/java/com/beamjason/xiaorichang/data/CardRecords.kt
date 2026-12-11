@@ -885,7 +885,10 @@ data class SpendStats(
         }
 
         fun dividedRounding(fen: Int, days: Int): Int {
-            val q = (2 * abs(fen) + days) / (2 * days)
+            require(days > 0)
+            val absFen = kotlin.math.abs(fen.toLong())
+            val d = days.toLong()
+            val q = ((2L * absFen + d) / (2L * d)).toInt()
             return if (fen < 0) -q else q
         }
     }

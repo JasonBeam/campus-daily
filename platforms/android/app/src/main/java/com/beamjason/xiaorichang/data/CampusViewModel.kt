@@ -588,7 +588,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         val cur=_state.value.cardRecords
         if(!force && (cur.hasLoaded || cur.loading)) return
         cardRecordsJob?.cancel()
-        _state.update { it.copy(cardRecords=it.cardRecords.copy(loading=true,error=null)) }
+        _state.update { it.copy(cardRecords=it.cardRecords.copy(loading=true,loadingMore=false,statsLoading=false,error=null)) }
         cardRecordsJob=viewModelScope.launch {
             try {
                 val activeId=campusApi.resolveActiveCardId(startedCampus)
@@ -652,7 +652,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         val startedCampus=_state.value.campus
         val cur=_state.value.cardRecords
         val existing=cardHistory
-        if(!startedCampus.configured || existing==null || cur.loading || cur.loadingMore || cur.reachedEnd) return
+        if(!startedCampus.configured || existing==null || cur.loading || cur.loadingMore || cur.statsLoading || cur.reachedEnd) return
         _state.update { it.copy(cardRecords=it.cardRecords.copy(loadingMore=true,error=null)) }
         cardRecordsJob=viewModelScope.launch {
             try {
@@ -688,12 +688,18 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         val inc=_state.value.cardRecords.includedCategories
         val readyStats=computeStats(history,span,inc)
         val needMore=history!=null && !history.hasRead(SpendStats.firstDayNeeded(span,history.todayMillis,TermStart.start(history.todayMillis))) && !history.reachedEnd
-        _state.update { it.copy(cardRecords=it.cardRecords.copy(span=span,stats=readyStats,statsLoading=needMore)) }
-        if(!needMore) return
+        if(!needMore) {
+            _state.update { it.copy(cardRecords=it.cardRecords.copy(span=span,stats=readyStats,statsLoading=false)) }
+            return
+        }
         val baseHistory=history ?: return
         val startedCampus=_state.value.campus
-        if(!startedCampus.configured) return
+        if(!startedCampus.configured) {
+            _state.update { it.copy(cardRecords=it.cardRecords.copy(span=span,stats=readyStats,statsLoading=false)) }
+            return
+        }
         cardRecordsJob?.cancel()
+        _state.update { it.copy(cardRecords=it.cardRecords.copy(span=span,stats=readyStats,loading=false,loadingMore=false,statsLoading=true,error=null)) }
         cardRecordsJob=viewModelScope.launch {
             try {
                 val activeId=activeCardIdForRecords ?: campusApi.resolveActiveCardId(startedCampus).also { activeCardIdForRecords=it }

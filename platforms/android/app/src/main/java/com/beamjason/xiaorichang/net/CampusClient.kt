@@ -160,12 +160,13 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
                 .put("appid", "wx7077a0b57d156efe")
         ) as? JSONArray ?: error("校园卡列表格式异常")
         val list = (0 until cards.length()).map { cards.getJSONObject(it) }
-        val card = (if (c.cardUnionId.isNotBlank()) list.singleOrNull { it.optString("custunionid") == c.cardUnionId } else null)
-            ?: list.singleOrNull { it.optString("custid") == c.custid }
+        val card = (if (c.cardUnionId.isNotBlank()) list.singleOrNull { scalarText(it.opt("custunionid")) == c.cardUnionId } else null)
+            ?: list.singleOrNull { scalarText(it.opt("custid")) == c.custid }
             ?: list.singleOrNull()
             ?: error("请在学校页面确认要使用的校园卡")
-        val id = card.optString("custid")
-        require(id.isNotBlank() && (!card.has("syscustid") || card.optString("syscustid") == c.syscustid)) {
+        val id = scalarText(card.opt("custid")).orEmpty()
+        val owner = scalarText(card.opt("syscustid"))
+        require(id.isNotBlank() && (owner == null || owner == c.syscustid)) {
             "校园卡账号不匹配，请重新登录"
         }
         id
