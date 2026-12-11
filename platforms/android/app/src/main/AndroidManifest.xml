@@ -16,6 +16,8 @@
     <queries>
         <package android:name="com.eg.android.AlipayGphone" />
         <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="alipays" /></intent>
+        <package android:name="com.midea.vm.washer" />
+        <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="ujing" android:host="index" /></intent>
     </queries>
     <application android:theme="@android:style/Theme.Material.Light.NoActionBar" android:label="校日常" android:icon="@mipmap/ic_launcher" android:usesCleartextTraffic="false" android:allowBackup="false" android:dataExtractionRules="@xml/data_extraction_rules" android:fullBackupContent="@xml/backup_rules">
         <receiver android:name=".data.LaundryReminderReceiver" android:exported="false">
