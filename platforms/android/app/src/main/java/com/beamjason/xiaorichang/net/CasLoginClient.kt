@@ -129,7 +129,8 @@ data class SchoolAccount(
     fun isHolding(nowMs: Long): Boolean {
         if (password.isNullOrEmpty() || paused) return false
         val sentAt = unansweredAtMs ?: return false
-        return nowMs < sentAt + HOLD_AFTER_NO_ANSWER_MS
+        // Guard against clock rollback locking out automatic login indefinitely (allow 60s skew).
+        return nowMs >= sentAt - 60_000L && nowMs < sentAt + HOLD_AFTER_NO_ANSWER_MS
     }
 
     fun automaticPassword(nowMs: Long): String? {

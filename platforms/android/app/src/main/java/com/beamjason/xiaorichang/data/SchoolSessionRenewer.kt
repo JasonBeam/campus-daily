@@ -55,7 +55,7 @@ class SchoolSessionRenewer(
     private val campusClient: CampusClient = CampusClient(),
     private val nowMs: () -> Long = System::currentTimeMillis
 ) {
-    private val renewMutex = Mutex()
+    private val authMutex = Mutex()
     private val random = SecureRandom()
 
     fun savedAccount(): SchoolAccount? = readJson(KEY_ACCOUNT)?.let(SchoolAccount::read)
@@ -70,7 +70,7 @@ class SchoolSessionRenewer(
         password: String,
         savePassword: Boolean,
         previousCampus: CampusConfig? = null
-    ): DirectLoginResult {
+    ): DirectLoginResult = authMutex.withLock {
         val account = rawAccount.trim()
         require(account.isNotEmpty() && password.isNotEmpty()) { "请输入学号和密码" }
         val visitorId = getOrCreateLoginDeviceId() ?: throw SchoolLoginFailure.CannotSave()
@@ -104,7 +104,7 @@ class SchoolSessionRenewer(
         }.onFailure {
             throw SchoolLoginFailure.CannotSave()
         }
-        return DirectLoginResult(campus = finalCampus, account = storedAccount)
+        DirectLoginResult(campus = finalCampus, account = storedAccount)
     }
 
     /**
@@ -117,7 +117,7 @@ class SchoolSessionRenewer(
         expiredCampus: CampusConfig,
         currentCampus: () -> CampusConfig,
         onRenewed: (CampusConfig) -> Unit
-    ): RenewOutcome = renewMutex.withLock {
+    ): RenewOutcome = authMutex.withLock {
         val latest = currentCampus()
         if (latest.configured && (latest.token != expiredCampus.token || latest.syscustid != expiredCampus.syscustid)) {
             return RenewOutcome.Renewed(latest)

@@ -124,6 +124,11 @@ class CasLoginAndRenewalTest {
         assertEquals("secret", saved.automaticPassword(afterHold))
         assertEquals(SchoolAccount.AutoLogin.ON, saved.autoLogin(afterHold))
 
+        // Clock rolled back significantly -> does not trap auto-login forever
+        val rolledBack = 10_000L - 120_000L
+        assertFalse(saved.isHolding(rolledBack))
+        assertEquals("secret", saved.automaticPassword(rolledBack))
+
         // Switching typed account away from saved unticks save-password; switching back re-ticks it
         assertTrue(SchoolAccount.savesPasswordByDefault(saved, "2024001122"))
         assertFalse(SchoolAccount.savePasswordAfterEdit(true, "2024001122", "2024999999", saved))
