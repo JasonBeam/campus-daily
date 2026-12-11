@@ -7,7 +7,11 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.TextAutoSize
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.pullToRefresh
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.style.LineHeightStyle
@@ -53,6 +57,52 @@ fun Page(padding:PaddingValues=PaddingValues(),modifier:Modifier=Modifier,spacin
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RefreshablePage(
+    isRefreshing:Boolean,
+    onRefresh:()->Unit,
+    padding:PaddingValues=PaddingValues(),
+    spacing:Dp=18.dp,
+    top:Dp=20.dp,
+    content:@Composable ColumnScope.()->Unit
+) {
+    val pullState=rememberPullToRefreshState()
+    val haptic=LocalHapticFeedback.current
+    val reachedThreshold by remember { derivedStateOf { pullState.distanceFraction>=1f } }
+    LaunchedEffect(reachedThreshold) {
+        if(reachedThreshold && !isRefreshing) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+    }
+    val density=LocalDensity.current
+    val threshold=64.dp
+    // Position the pull-to-refresh container below the opaque top bar so the
+    // spinner slides out visibly instead of being hidden behind CampusHeader.
+    Box(
+        Modifier.fillMaxSize()
+            .padding(top=padding.calculateTopPadding())
+            .clipToBounds()
+            .pullToRefresh(isRefreshing=isRefreshing,state=pullState,threshold=threshold,onRefresh=onRefresh)
+    ) {
+        Page(
+            padding=PaddingValues(bottom=padding.calculateBottomPadding()),
+            modifier=Modifier.graphicsLayer {
+                val fraction=pullState.distanceFraction.coerceIn(0f,1.35f)
+                translationY=fraction*with(density){48.dp.toPx()}
+            },
+            spacing=spacing,
+            top=top,
+            content=content
+        )
+        PullToRefreshDefaults.Indicator(
+            state=pullState,
+            isRefreshing=isRefreshing,
+            modifier=Modifier.align(Alignment.TopCenter),
+            containerColor=MaterialTheme.colorScheme.surface,
+            color=MaterialTheme.colorScheme.primary
+        )
+    }
+}
+
 @Composable
 fun NavRow(title:String,detail:String,icon:ImageVector=Icons.Default.Settings,done:Boolean=false,onClick:()->Unit) {
     Row(Modifier.fillMaxWidth().clickable(onClick=onClick).padding(vertical=10.dp).heightIn(min=56.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(14.dp)) {
@@ -62,11 +112,13 @@ fun NavRow(title:String,detail:String,icon:ImageVector=Icons.Default.Settings,do
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,refresh:()->Unit) {
-    PullToRefreshBox(isRefreshing=s.busy.any {it in setOf("card","power")},onRefresh=refresh) {
-        Page(padding) {
+    RefreshablePage(
+        isRefreshing=s.busy.any {it in setOf("card","power","orderRefresh")},
+        onRefresh=refresh,
+        padding=padding
+    ) {
             NativeText(s.campus.dorm.ifBlank { "尚未选择宿舍" },style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
             Group(padding=PaddingValues(start=16.dp,end=16.dp,top=6.dp,bottom=16.dp),spacing=16.dp) {
                 Row(verticalAlignment=Alignment.CenterVertically) {
@@ -111,7 +163,6 @@ fun HomeScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,ref
                 }
             }}
             Hint("下拉刷新余额")
-        }
     }
 }
 
@@ -574,7 +625,7 @@ fun LaundryLoginScreen(s:CampusUiState,padding:PaddingValues,vm:CampusViewModel)
 }
 
 @Composable
-fun LaundryScreen(s:CampusUiState,padding:PaddingValues,actions:LaundryActions,navigate:(String)->Unit,scan:()->Unit) {
+fun LaundryScreen(s:CampusUiState,padding:PaddingValues,actions:LaundryActions,navigate:(String)->Unit,scan:()->Unit,pickPhoto:()->Unit={}) {
     var qr by remember {mutableStateOf("")}
     var selectedProgram by rememberSaveable(s.washer?.id) {mutableIntStateOf(-1)}
     var confirm by remember {mutableStateOf<WasherProgram?>(null)}
@@ -603,8 +654,9 @@ fun LaundryScreen(s:CampusUiState,padding:PaddingValues,actions:LaundryActions,n
                     if(w.state==1 && s.checkout?.deviceId!=w.id)Hint("这台机器正在使用，暂未取得剩余时间。")
                 } else Group {
                     NativeText("等待设备信息",style=MaterialTheme.typography.titleLarge)
-                    Hint("扫码保存常用机器，以后直接打开。")
+                    Hint("扫码或选图保存常用机器，以后直接打开。")
                     ActionButton("添加洗衣机",onClick=scan)
+                    OutlinedButton(onClick=pickPhoto,enabled=!busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { NativeText("从相册选二维码照片") }
                 }
                 if(s.checkout!=null && !s.unresolvedLaundry)Group(padding=PaddingValues(16.dp)){Row {NativeText(s.checkout.order?.label ?: "上次订单已结束",Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium);Hint(if(s.checkout.order?.unpaid==true)"未支付" else "已付款")}}
                 if(s.checkout!=null && s.unresolvedLaundry)LaundryOrderCard(s,actions.refreshOrder,actions.cancel,actions.pay)
@@ -625,7 +677,7 @@ fun LaundryScreen(s:CampusUiState,padding:PaddingValues,actions:LaundryActions,n
                     Hint("先放好衣物。确认机器与程序后再下单，付款可能使设备开始运行。")
                 }
                 if(w==null)Group {
-                    NavRow("常用洗衣机","扫描或粘贴机身二维码",Icons.Default.QrCodeScanner,onClick=scan)
+                    NavRow("常用洗衣机","扫码、相册选图或粘贴机身二维码",Icons.Default.QrCodeScanner,onClick=scan)
                     var manual by rememberSaveable {mutableStateOf(false)}
                     TextButton({manual=!manual}){NativeText("粘贴二维码链接")}
                     if(manual){OutlinedTextField(qr,{qr=it},label={NativeText("U净机身二维码链接")},modifier=Modifier.fillMaxWidth());OutlinedButton({actions.read(qr)},enabled=!busy && qr.isNotBlank()){NativeText("读取并保存")}}
@@ -647,7 +699,13 @@ fun LaundryScreen(s:CampusUiState,padding:PaddingValues,actions:LaundryActions,n
 data class LaundryActions(val select:(SavedWasher)->Unit={},val read:(String)->Unit={},val refresh:()->Unit={},val create:(WasherProgram)->Unit={},val refreshOrder:()->Unit={},val cancel:()->Unit={},val pay:()->Unit={},val createImmediate:(WasherProgram)->Unit={})
 
 @Composable
-fun OrdersScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,refresh:()->Unit,cancel:()->Unit,pay:()->Unit) = Page(padding,spacing=0.dp,top=0.dp) {
+fun OrdersScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,refresh:()->Unit,cancel:()->Unit,pay:()->Unit) = RefreshablePage(
+    isRefreshing="orderRefresh" in s.busy,
+    onRefresh=refresh,
+    padding=padding,
+    spacing=0.dp,
+    top=0.dp
+) {
     val r=s.checkout
     if(r==null && s.waterSession==null)Group {Icon(Icons.Default.History,null,tint=MaterialTheme.colorScheme.onSurfaceVariant);NativeText("还没有使用记录",style=MaterialTheme.typography.titleLarge);Hint("在本 App 使用热水或洗衣后，最近记录会显示在这里。")}
     if(r!=null){
@@ -726,7 +784,7 @@ fun clockSeconds(at:Long):String=SimpleDateFormat("HH:mm:ss",Locale.CHINA).forma
 
 
 @Composable
-fun WasherSetupScreen(s:CampusUiState,padding:PaddingValues,actions:LaundryActions,navigate:(String)->Unit,scan:()->Unit)=Page(padding) {
+fun WasherSetupScreen(s:CampusUiState,padding:PaddingValues,actions:LaundryActions,navigate:(String)->Unit,scan:()->Unit,pickPhoto:()->Unit={})=Page(padding) {
     var qr by remember {mutableStateOf("")}
     val busy=s.transactionBusy || "washer" in s.busy
     Group {
@@ -734,9 +792,10 @@ fun WasherSetupScreen(s:CampusUiState,padding:PaddingValues,actions:LaundryActio
     }
     Group {
         NativeText("常用洗衣机",style=MaterialTheme.typography.titleMedium)
-        if(s.washers.isEmpty())Hint("扫描机身二维码，保存后即可直接使用。")
+        if(s.washers.isEmpty())Hint("扫描机身二维码，或从相册选二维码照片保存后即可直接使用。")
         s.washers.forEach {item->ChoiceRow("${item.name} · ${item.number}",s.selectedWasher==item.id,!busy){actions.select(item)}}
         ActionButton("扫描洗衣机二维码",enabled=s.account!=null && !busy,onClick=scan)
+        OutlinedButton(onClick=pickPhoto,enabled=s.account!=null && !busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { NativeText("从相册选二维码照片") }
     }
     if(s.account!=null)Group {
         NativeText("也可以粘贴二维码链接",style=MaterialTheme.typography.bodyMedium)
