@@ -18,13 +18,27 @@ data class DormSetup(val identity:DormIdentity?=null,val levels:List<List<Option
     val readIdentities:Map<String,String> = emptyMap(),val checkingAddress:String?=null,val checkingIndex:Int=0,val suggestedPower:CampusPowerSuggestion?=null,val autoMatched:Boolean=false,
     val matchingPower:Boolean=false,val serviceEnabled:Boolean?=null)
 data class PowerSetup(val options:List<Option> = emptyList(),val path:List<Option> = emptyList(),val meters:List<PowerMeter> = emptyList())
+data class CardRecordsUiState(
+    val loading: Boolean = false,
+    val loadingMore: Boolean = false,
+    val error: String? = null,
+    val days: List<CardDay> = emptyList(),
+    val reachedEnd: Boolean = false,
+    val hasLoaded: Boolean = false,
+    val span: SpendSpan = SpendSpan.WEEK,
+    val includedCategories: Set<CardRecordKind> = SpendCategories.defaultIncluded,
+    val stats: SpendStats? = null,
+    val statsLoading: Boolean = false
+)
 data class CampusUiState(val campus:CampusConfig=CampusConfig(),val water:WaterSettings=WaterSettings(),val account:UjingAccount?=null,
     val washers:List<SavedWasher> = emptyList(),val selectedWasher:String?=null,val washer:WasherSnapshot?=null,val cache:BalanceCache=BalanceCache(),
     val cardError:String?=null,val powerError:String?=null,val washerError:String?=null,val waterSession:ShowerSession?=null,
     val checkout:CheckoutRecord?=null,val busy:Set<String> = emptySet(),val message:String?=null,val storageIssue:Boolean=false,
     val dormSetup:DormSetup=DormSetup(),val powerSetup:PowerSetup=PowerSetup(),val webSession:CampusWebSession?=null,
     val matchingPower:Boolean=false,val powerChoices:List<CampusPowerCandidate> = emptyList(),val powerMatchIssue:String?=null,
-    val waterInspection:String?=null,val pendingWaterHistory:Int=0,val allowsDebtShower:Boolean=false,val debtShowerTurnOffUnstored:Boolean=false) {
+    val waterInspection:String?=null,val pendingWaterHistory:Int=0,val allowsDebtShower:Boolean=false,val debtShowerTurnOffUnstored:Boolean=false,
+    val schoolAccount:SchoolAccount?=null,val loginError:String?=null,val loginBlock:SchoolLoginBlock?=null,val loginClearPasswordTick:Int=0,
+    val cardRecords:CardRecordsUiState=CardRecordsUiState()) {
     val setupCount get() = (if(campus.configured) 1 else 0)+(if(water.configured) 1 else 0)
     val unresolvedWater get() = waterSession!=null && waterSession.stage!=ShowerStage.SETTLED
     val unresolvedLaundry get() = checkout!=null && checkout.stage!=CheckoutStage.COMPLETED
@@ -44,6 +58,11 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
     private val transport=suppliedWaterTransport ?: BleWaterTransport(application)
     private val waterController=WaterController(application,transport)
     private val debtOverride=ShowerStartOverrideController(SecureShowerOverrideStore(secure))
+    private val sessionRenewer=SchoolSessionRenewer(SecureCredentialStore(secure), campusClient = campusApi)
+    private val recordsPrefs=application.getSharedPreferences("campus.records.prefs",android.content.Context.MODE_PRIVATE)
+    private var cardHistory:CardHistory?=null
+    private var activeCardIdForRecords:String?=null
+    private var cardRecordsJob:Job?=null
     private var startupError=false
     private fun read(key:String):JSONObject? = try { secure.get(key)?.let { JSONObject(it.toString(Charsets.UTF_8)) } }
         catch(_:Exception) { startupError=true; null }
@@ -110,8 +129,31 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         return CampusUiState(campus,water,account,washers,read("ujing.selection")?.text("id") ?: washers.firstOrNull()?.id,
             cache=cache,waterSession=waterController.session,checkout=checkoutController?.record,pendingWaterHistory=waterController.archivedSessions.size,
             allowsDebtShower=debtOverride.isOn,debtShowerTurnOffUnstored=debtOverride.turnOffUnstored,
+            schoolAccount=sessionRenewer.savedAccount(),
             storageIssue=startupError || waterController.blocked,
-            message=if(startupError || waterController.blocked) "本机加密记录读取失败，请保留 App 数据并联系开发者核对，暂不可进行交易" else null)
+            message=if(startupError || waterController.blocked) "本机加密记录读取失败，请保留 App 数据并联系开发者核对，暂不可进行交易" else null,
+            cardRecords=CardRecordsUiState(span=loadSavedSpan(),includedCategories=loadSavedIncludedCategories()))
+    }
+    private fun loadSavedSpan():SpendSpan = SpendSpan.fromRaw(recordsPrefs.getString("records.statsSpan",null))
+    private fun loadSavedIncludedCategories():Set<CardRecordKind> {
+        if(!recordsPrefs.contains("records.statsCategories")) return SpendCategories.defaultIncluded
+        val raw=recordsPrefs.getString("records.statsCategories","")?.split(",")?.mapNotNull { CardRecordKind.fromRaw(it.trim()) }?.toSet().orEmpty()
+        val included=SpendCategories.all.filter { it !in raw }.toSet()
+        return included.ifEmpty { SpendCategories.defaultIncluded }
+    }
+    private fun saveIncludedCategories(included:Set<CardRecordKind>) {
+        val excluded=SpendCategories.all.filter { it !in included }.joinToString(",") { it.rawValue }
+        recordsPrefs.edit().putString("records.statsCategories",excluded).apply()
+    }
+    private fun computeStats(history:CardHistory?,span:SpendSpan,included:Set<CardRecordKind>):SpendStats? {
+        val h=history ?: return null
+        return SpendStats.make(span,h,TermStart.start(h.todayMillis),included,System.currentTimeMillis())
+    }
+    private fun clearCardRecordsSession(resetPrefs:Boolean) {
+        cardRecordsJob?.cancel(); cardRecordsJob=null
+        cardHistory=null; activeCardIdForRecords=null
+        if(resetPrefs) recordsPrefs.edit().clear().apply()
+        _state.update { it.copy(cardRecords=CardRecordsUiState(span=loadSavedSpan(),includedCategories=loadSavedIncludedCategories())) }
     }
     private fun transactionAllowed() { check(!_state.value.storageIssue) { "加密记录尚未核对，已暂停交易" } }
     private fun action(key:String,block:suspend ()->Unit) {
@@ -127,55 +169,174 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
     }
     fun notice(value:String?) { _state.update { it.copy(message=value) } }
     fun resume() { provisionBundledPlatform();provisionDevelopmentPlatform(); refresh(); matchPowerAutomatically(); if(_state.value.checkout?.orderId!=null) refreshOrder(false); selectedWasher()?.let { refreshWasher(it,false) } }
+    private fun CampusConfig.sameAccountAs(other:CampusConfig):Boolean =
+        configured && other.configured && areaCode==other.areaCode && (
+            (cardUnionId.isNotBlank() && other.cardUnionId.isNotBlank() && cardUnionId==other.cardUnionId) ||
+                syscustid==other.syscustid
+            )
+
+    private fun applyRenewedCampus(expectedBase:CampusConfig,fresh:CampusConfig) {
+        val current=_state.value
+        if(current.storageIssue || !current.campus.sameCardSession(expectedBase)) return
+        val merged=fresh.copy(
+            dorm=fresh.dorm.ifBlank { current.campus.dorm },
+            buildingId=fresh.buildingId.ifBlank { current.campus.buildingId },
+            meterId=fresh.meterId.ifBlank { current.campus.meterId },
+            portalDormAddress=fresh.portalDormAddress.ifBlank { current.campus.portalDormAddress }
+        )
+        val cache=current.cache.copy(owner=merged.owner,cardOwner=merged.cardOwner)
+        saveSettings(merged,current.water)
+        write("campus.balance-cache",cache.json())
+        activeCardIdForRecords=merged.custid.takeIf { it.isNotBlank() }
+        _state.update { it.copy(campus=merged,cache=cache,schoolAccount=sessionRenewer.savedAccount()) }
+    }
+
+    private suspend fun <T> withAutoRenew(started:CampusConfig, block:suspend (CampusConfig)->T):Pair<CampusConfig,T> {
+        return try {
+            started to block(started)
+        } catch(e:CampusSessionExpiredException) {
+            when(val outcome=sessionRenewer.renewSession(started, { _state.value.campus }, { fresh -> applyRenewedCampus(started,fresh) })) {
+                is RenewOutcome.Renewed -> {
+                    val active=_state.value.campus.takeIf { it.sameAccountAs(outcome.campus) } ?: outcome.campus
+                    active to block(active)
+                }
+                is RenewOutcome.Failed -> {
+                    _state.update { it.copy(schoolAccount=sessionRenewer.savedAccount()) }
+                    throw outcome.error
+                }
+                RenewOutcome.NeedsLogin -> {
+                    _state.update { it.copy(schoolAccount=sessionRenewer.savedAccount()) }
+                    throw e
+                }
+            }
+        }
+    }
+
     fun refresh(force:Boolean=false) {
         val c=_state.value.campus; if(!c.configured) return
         val cardKey="card:${c.cardOwner}"
         val powerKey="power:${c.owner}:${c.buildingId}:${c.meterId}"
         if(balanceRefresh.due(cardKey,force)) action("card") {
             try {
-                val value=campusApi.balance(c); if(!_state.value.campus.sameCardSession(c)) return@action
-                val next=_state.value.cache.copy(card=value,cardAt=System.currentTimeMillis(),cardOwner=c.cardOwner); write("campus.balance-cache",next.json())
-                _state.update { it.copy(cache=next,cardError=null) }
-                balanceRefresh.succeeded(cardKey)
-            } catch(e:Exception) { if(e is CancellationException) throw e; if(_state.value.campus==c) _state.update { it.copy(cardError=message(e)) } }
+                val (used,value)=withAutoRenew(c) { campusApi.balance(it) }
+                val live=_state.value.campus
+                if(!live.sameCardSession(used) && !live.sameAccountAs(used)) return@action
+                val next=_state.value.cache.copy(owner=live.owner,card=value,cardAt=System.currentTimeMillis(),cardOwner=live.cardOwner); write("campus.balance-cache",next.json())
+                _state.update { it.copy(cache=next,cardError=null,schoolAccount=sessionRenewer.savedAccount()) }
+                balanceRefresh.succeeded("card:${live.cardOwner}")
+            } catch(e:Exception) {
+                if(e is CancellationException) throw e
+                val live=_state.value.campus
+                if(live.sameCardSession(c) || (c.cardUnionId.isNotBlank() && live.cardUnionId==c.cardUnionId)) {
+                    _state.update { it.copy(cardError=message(e),schoolAccount=sessionRenewer.savedAccount()) }
+                }
+            }
         }
         if(c.buildingId.isNotBlank() && balanceRefresh.due(powerKey,force)) action("power") {
             try {
-                val value=campusApi.electricity(c); if(_state.value.campus!=c) return@action
-                val next=_state.value.cache.copy(power=value,powerAt=System.currentTimeMillis()); write("campus.balance-cache",next.json())
-                _state.update { it.copy(cache=next,powerError=null) }
-                balanceRefresh.succeeded(powerKey)
-            } catch(e:Exception) { if(e is CancellationException) throw e; if(_state.value.campus==c) _state.update { it.copy(powerError=message(e)) } }
+                val (used,value)=withAutoRenew(c) { campusApi.electricity(it) }
+                val live=_state.value.campus
+                if(!live.sameAccountAs(used) || live.buildingId!=used.buildingId || live.meterId!=used.meterId) return@action
+                val next=_state.value.cache.copy(owner=live.owner,power=value,powerAt=System.currentTimeMillis()); write("campus.balance-cache",next.json())
+                _state.update { it.copy(cache=next,powerError=null,schoolAccount=sessionRenewer.savedAccount()) }
+                balanceRefresh.succeeded("power:${live.owner}:${live.buildingId}:${live.meterId}")
+            } catch(e:Exception) {
+                if(e is CancellationException) throw e
+                val live=_state.value.campus
+                if(live==c || (c.cardUnionId.isNotBlank() && live.cardUnionId==c.cardUnionId && live.buildingId==c.buildingId && live.meterId==c.meterId)) {
+                    _state.update { it.copy(powerError=message(e),schoolAccount=sessionRenewer.savedAccount()) }
+                }
+            }
+        }
+    }
+    fun clearLoginError() { _state.update { it.copy(loginError=null,loginBlock=null) } }
+    fun clearSavedPassword() {
+        viewModelScope.launch {
+            try {
+                val updated=sessionRenewer.clearSavedPassword()
+                _state.update { it.copy(schoolAccount=updated,message="已清除本机保存的密码") }
+            } catch(e:CancellationException) {
+                throw e
+            } catch(_:Exception) {
+                _state.update { it.copy(message="清除保存的密码失败，请重试") }
+            }
+        }
+    }
+    fun loginWithPassword(account:String,password:String,savePassword:Boolean,onSaved:(CampusConfig)->Unit={}) {
+        if("login" in _state.value.busy) return
+        _state.update { it.copy(busy=it.busy+"login",loginError=null,loginBlock=null,message=null) }
+        viewModelScope.launch {
+            try {
+                transactionAllowed()
+                check(!_state.value.transactionBusy && !_state.value.unresolvedWater && !_state.value.unresolvedLaundry) { "请先完成或核对当前订单，再更换学校账号" }
+                var committed:CampusConfig?=null
+                val result=sessionRenewer.loginWithPassword(account,password,savePassword,_state.value.campus.takeIf { it.configured }) { pending ->
+                    committed=persistCampusLogin(pending.campus,pending.account)
+                }
+                _state.update { it.copy(schoolAccount=result.account) }
+                finishCampusLogin(committed ?: result.campus, onSaved)
+            } catch(e:CancellationException) {
+                throw e
+            } catch(e:SchoolLoginFailure) {
+                val block=(e as? SchoolLoginFailure.CannotLoginDirectly)?.block
+                _state.update {
+                    it.copy(
+                        loginError=e.message ?: "暂时无法直接登录，请稍后重试",
+                        loginBlock=block,
+                        loginClearPasswordTick=if(e.keepsTypedPassword) it.loginClearPasswordTick else it.loginClearPasswordTick+1
+                    )
+                }
+            } catch(e:Exception) {
+                _state.update { it.copy(loginError=message(e),loginBlock=null) }
+            } finally {
+                _state.update { it.copy(busy=it.busy-"login") }
+            }
         }
     }
     fun acceptLogin(c:CampusConfig,onSaved:()->Unit={}) = action("login") {
-        transactionAllowed(); check(!_state.value.transactionBusy && !_state.value.unresolvedWater && !_state.value.unresolvedLaundry) { "请先完成或核对当前订单，再更换学校账号" }
+        val next=sessionRenewer.runWebLogin {
+            persistCampusLogin(c,null)
+        }
+        _state.update { it.copy(schoolAccount=sessionRenewer.savedAccount()) }
+        finishCampusLogin(next) { onSaved() }
+    }
+    private fun persistCampusLogin(c:CampusConfig,account:SchoolAccount?):CampusConfig {
+        transactionAllowed()
+        check(!_state.value.transactionBusy && !_state.value.unresolvedWater && !_state.value.unresolvedLaundry) { "请先完成或核对当前订单，再更换学校账号" }
         cancelPowerMatching()
         val old=_state.value.campus
         val own=c.copy(dorm=PortalDormAddress.parse(c.portalDormAddress)?.shortRoom.orEmpty())
         val moved=PortalDormAddress.hasMoved(old.portalDormAddress,c.portalDormAddress)
-        val next=if(!moved && old.syscustid==c.syscustid && old.areaCode==c.areaCode) own.copy(dorm=old.dorm.ifBlank{own.dorm},buildingId=old.buildingId,meterId=old.meterId,portalDormAddress=c.portalDormAddress.ifBlank{old.portalDormAddress}) else own
-        val changed=old.syscustid!=c.syscustid || old.areaCode!=c.areaCode
+        val samePerson=old.configured && old.areaCode==c.areaCode && (
+            (old.cardUnionId.isNotBlank() && c.cardUnionId.isNotBlank() && old.cardUnionId==c.cardUnionId) ||
+                (old.syscustid==c.syscustid)
+            )
+        val next=if(!moved && samePerson) own.copy(dorm=old.dorm.ifBlank{own.dorm},buildingId=old.buildingId,meterId=old.meterId,portalDormAddress=c.portalDormAddress.ifBlank{old.portalDormAddress}) else own
+        val changed=!samePerson
         val water=if((changed || moved) && _state.value.water.access!=null) WaterSettings() else if(changed || moved) _state.value.water.copy(studentId="",schoolId="",machineId="",address=null,room="") else _state.value.water
         saveSettings(next,water)
-        _state.update { it.copy(campus=next,water=water,waterInspection=null,
+        if(changed || !old.sameCardSession(next)) clearCardRecordsSession(resetPrefs=changed)
+        _state.update { it.copy(campus=next,water=water,waterInspection=null,schoolAccount=account,loginError=null,loginBlock=null,
             cache=if(changed) BalanceCache(owner=next.owner,cardOwner=next.cardOwner) else {
-                val card=if(it.cache.cardOwner!=next.cardOwner) it.cache.copy(card=null,cardAt=0,cardOwner=next.cardOwner) else it.cache
+                val card=if(it.cache.cardOwner!=next.cardOwner) it.cache.copy(owner=next.owner,card=null,cardAt=0,cardOwner=next.cardOwner) else it.cache.copy(owner=next.owner,cardOwner=next.cardOwner)
                 if(moved) card.copy(power=null,powerAt=0) else card
             },cardError=null,powerError=null,webSession=null,dormSetup=DormSetup(),message="学校账号已保存") }
         attempts.clear();balanceRefresh.clear()
+        return next
+    }
+    private suspend fun finishCampusLogin(next:CampusConfig,onSaved:(CampusConfig)->Unit) {
         matchPowerAutomatically()
         try {ensureWaterAccess(next)}catch(e:Exception){if(e is CancellationException)throw e;notice("学校账号已保存；热水自动连接暂未完成，请在宿舍页面重试")}
-        onSaved(); refresh(true)
+        onSaved(next); refresh(true)
     }
     private suspend fun ensureWaterAccess(c:CampusConfig) {
         transactionAllowed();check(!_state.value.unresolvedWater){"请先核对当前热水会话"}
         val old=_state.value.water
         if(old.hasPlatform && old.access==null)return
         val seed=bundledPlatform ?: error("当前安装包未包含热水平台配置，请更新完整版本")
-        val identity=if(old.access!=null)campusApi.readDormIdentity(c,seed.platform()) else null
+        val identity=if(old.access!=null) withAutoRenew(c) { campusApi.readDormIdentity(it,seed.platform()) }.second else null
         val current=_state.value
-        check(current.campus.sameDormSession(c)){"账号或宿舍已变化，请重新读取"}
+        check(current.campus.sameDormSession(c) || current.campus.sameAccountAs(c)){"账号或宿舍已变化，请重新读取"}
         check(current.water==old){"热水配置已变化，请重试"}
         val next=if(identity!=null)migrateWaterToDirect(old,seed,identity,c.waterAccessOwner(),_state.value.unresolvedWater) else seed
         saveSettings(current.campus,next);_state.update{it.copy(water=next,dormSetup=DormSetup(),waterInspection=null)}
@@ -202,10 +363,10 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         val s=_state.value
         check(!s.unresolvedWater) { "当前有未完成热水会话，暂不能更换设备" }
         check(s.water.access==null){"请更新完整版本后重新登录学校账号"}
-        val identity=campusApi.readDormIdentity(s.campus,s.water.platform())
+        val (usedCampus,identity)=withAutoRenew(s.campus) { campusApi.readDormIdentity(it,s.water.platform()) }
         val root=campusApi.dormOptions(identity.schoolId,false,s.water.platform())
         var draft=autoSingleDorm(s,DormSetup(identity=identity,levels=listOf(root)))
-        val address=PortalDormAddress.parse(s.campus.portalDormAddress)
+        val address=PortalDormAddress.parse(usedCampus.portalDormAddress)
         if(address!=null) {
             while(draft.path.size<4) {
                 val level=draft.path.size
@@ -218,7 +379,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                 draft=draft.copy(autoMatched=true,selected=draft.machines.singleOrNull())
             }
         }
-        check(_state.value.campus.sameDormSession(s.campus) && _state.value.water==s.water) { "学校账号或宿舍已变化，请重新读取" }
+        check((_state.value.campus.sameDormSession(usedCampus) || _state.value.campus.sameAccountAs(usedCampus)) && _state.value.water==s.water) { "学校账号或宿舍已变化，请重新读取" }
         _state.update { it.copy(dormSetup=draft) }
         require(root.isNotEmpty()) { "学校未返回宿舍列表，请稍后重试" }
     }
@@ -393,15 +554,15 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
     }
     fun loadPower() = action("powerSetup") {
         val c=_state.value.campus; require(c.configured) { "请先登录学校账号" }
-        val values=campusApi.powerBuildings(c)
-        check(_state.value.campus==c) { "账号已变化，请重新读取" }
+        val (used,values)=withAutoRenew(c) { campusApi.powerBuildings(it) }
+        check(_state.value.campus==used || _state.value.campus.sameAccountAs(used)) { "账号已变化，请重新读取" }
         _state.update { it.copy(powerSetup=PowerSetup(options=values)) }
     }
     fun choosePower(option:Option) = action("powerSetup") {
         val s=_state.value; require(option in s.powerSetup.options)
-        val children=campusApi.powerBuildings(s.campus,option.id)
-        val meters=if(children.isEmpty()) campusApi.powerMeters(s.campus,option.id) else emptyList()
-        check(_state.value.campus==s.campus) { "账号已变化，请重新读取" }
+        val (used,children)=withAutoRenew(s.campus) { campusApi.powerBuildings(it,option.id) }
+        val (used2,meters)=if(children.isEmpty()) withAutoRenew(used) { campusApi.powerMeters(it,option.id) } else used to emptyList()
+        check(_state.value.campus==used2 || _state.value.campus.sameAccountAs(used2)) { "账号已变化，请重新读取" }
         _state.update { it.copy(powerSetup=PowerSetup(children,s.powerSetup.path+option,meters)) }
         require(children.isNotEmpty() || meters.isNotEmpty()) { "此位置未返回电表，请重新选择" }
     }
@@ -415,7 +576,8 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
     }
     fun prepareRecharge() = action("recharge") {
         _state.update { it.copy(webSession=null) }; val c=_state.value.campus
-        val result=campusApi.webSession(c); check(_state.value.campus==c) { "账号已变化，请重试" }
+        val (used,result)=withAutoRenew(c) { campusApi.webSession(it) }
+        check(_state.value.campus==used || _state.value.campus.sameAccountAs(used)) { "账号已变化，请重试" }
         _state.update { it.copy(webSession=result) }
     }
     /** Read-only identity check from the water page; no authorization or transaction. */
@@ -463,18 +625,18 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
     /** Every new authorization uses this read, never a cached or previously positive balance. */
     private suspend fun verifyShowerBalance(c:CampusConfig) {
         require(c.configured) { "请先登录学校账号，核对校园卡余额" }
-        val read=try { campusApi.showerBalanceRead(c) }
+        val (used,read)=try { withAutoRenew(c) { campusApi.showerBalanceRead(it) } }
             catch(e:CancellationException){throw e}
             catch(e:Exception){
                 val detail=e.message?.takeIf { it.contains("重新登录") || it.contains("校园卡") }
                 error(detail ?: "暂时无法核验校园卡余额，请检查网络或重新登录后再开始洗澡")
             }
         val current=_state.value.campus
-        val updatedCampus=applyVerifiedShowerCustId(current,c,read.freshCustId)
+        val updatedCampus=applyVerifiedShowerCustId(current,used,read.freshCustId)
         val next=_state.value.cache.copy(card=read.balance,cardAt=System.currentTimeMillis(),cardOwner=updatedCampus.cardOwner)
         if(updatedCampus!=current) saveSettings(updatedCampus,_state.value.water)
         write("campus.balance-cache",next.json())
-        _state.update { it.copy(campus=updatedCampus,cache=next,cardError=null) }
+        _state.update { it.copy(campus=updatedCampus,cache=next,cardError=null,schoolAccount=sessionRenewer.savedAccount()) }
         ShowerBalanceGate.requirePositive(read.balance)
     }
     fun reviewWater() = action("water") {
@@ -542,7 +704,168 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         checkoutController?.cancel(a); notice("已核对服务器返回的订单状态")
         checkoutController?.record?.let { LaundryReminders(getApplication()).update(it) }
     }
-    override fun onCleared() { transport.disconnect(); super.onCleared() }
+    fun loadCardRecords(force:Boolean=false) {
+        val startedCampus=_state.value.campus
+        if(!startedCampus.configured) return
+        val cur=_state.value.cardRecords
+        if(!force && (cur.hasLoaded || cur.loading)) return
+        cardRecordsJob?.cancel()
+        _state.update { it.copy(cardRecords=it.cardRecords.copy(loading=true,loadingMore=false,statsLoading=false,error=null)) }
+        cardRecordsJob=viewModelScope.launch {
+            try {
+                val (usedCampus,activeId)=withAutoRenew(startedCampus) { campusApi.resolveActiveCardId(it) }
+                if(!_state.value.campus.sameCardSession(usedCampus) && !_state.value.campus.sameAccountAs(usedCampus)) return@launch
+                activeCardIdForRecords=activeId
+                val now=System.currentTimeMillis()
+                val firstLoad=CardHistory.loadMore(CardHistory(now)) { q ->
+                    campusApi.cardRecords(usedCampus,activeId,q.begin,q.end,q.page,q.pageSize)
+                }
+                if(!_state.value.campus.sameCardSession(usedCampus) && !_state.value.campus.sameAccountAs(usedCampus)) return@launch
+                if(firstLoad.failure!=null && firstLoad.history.records.isEmpty()) {
+                    _state.update { it.copy(cardRecords=it.cardRecords.copy(loading=false,statsLoading=false,error=message(firstLoad.failure))) }
+                    return@launch
+                }
+                var history=firstLoad.history
+                cardHistory=history
+                val snapSpan=_state.value.cardRecords.span
+                val snapInc=_state.value.cardRecords.includedCategories
+                val initialStats=computeStats(history,snapSpan,snapInc)
+                val targetDay=SpendStats.firstDayNeeded(snapSpan,history.todayMillis,TermStart.start(history.todayMillis))
+                val needMoreForStats=!history.hasRead(targetDay) && !history.reachedEnd && firstLoad.failure==null
+                _state.update {
+                    it.copy(cardRecords=it.cardRecords.copy(
+                        loading=false,
+                        hasLoaded=true,
+                        error=firstLoad.failure?.let(::message),
+                        days=CardDays.groups(history,now),
+                        reachedEnd=history.reachedEnd,
+                        stats=initialStats,
+                        statsLoading=needMoreForStats
+                    ))
+                }
+                if(needMoreForStats) {
+                    val more=CardHistory.loadThrough(history,targetDay) { q ->
+                        campusApi.cardRecords(usedCampus,activeId,q.begin,q.end,q.page,q.pageSize)
+                    }
+                    if(!_state.value.campus.sameCardSession(usedCampus) && !_state.value.campus.sameAccountAs(usedCampus)) return@launch
+                    history=more.history
+                    cardHistory=history
+                    val curState=_state.value.cardRecords
+                    _state.update {
+                        it.copy(cardRecords=curState.copy(
+                            days=CardDays.groups(history,System.currentTimeMillis()),
+                            reachedEnd=history.reachedEnd,
+                            stats=computeStats(history,curState.span,curState.includedCategories),
+                            statsLoading=false,
+                            error=more.failure?.let(::message) ?: curState.error
+                        ))
+                    }
+                }
+            } catch(e:CancellationException) {
+                throw e
+            } catch(e:Exception) {
+                if(_state.value.campus.sameCardSession(startedCampus) || _state.value.campus.sameAccountAs(startedCampus)) {
+                    _state.update { it.copy(cardRecords=it.cardRecords.copy(loading=false,statsLoading=false,error=message(e))) }
+                }
+            }
+        }
+    }
+    fun loadMoreCardRecords() {
+        val startedCampus=_state.value.campus
+        val cur=_state.value.cardRecords
+        val existing=cardHistory
+        if(!startedCampus.configured || existing==null || cur.loading || cur.loadingMore || cur.statsLoading || cur.reachedEnd) return
+        _state.update { it.copy(cardRecords=it.cardRecords.copy(loadingMore=true,error=null)) }
+        cardRecordsJob=viewModelScope.launch {
+            try {
+                val (usedCampus,activeId)=activeCardIdForRecords?.let { startedCampus to it }
+                    ?: withAutoRenew(startedCampus) { campusApi.resolveActiveCardId(it) }.also { activeCardIdForRecords=it.second }
+                if(!_state.value.campus.sameCardSession(usedCampus) && !_state.value.campus.sameAccountAs(usedCampus)) return@launch
+                val res=CardHistory.loadMore(existing) { q ->
+                    campusApi.cardRecords(usedCampus,activeId,q.begin,q.end,q.page,q.pageSize)
+                }
+                if(!_state.value.campus.sameCardSession(usedCampus) && !_state.value.campus.sameAccountAs(usedCampus)) return@launch
+                cardHistory=res.history
+                val latest=_state.value.cardRecords
+                _state.update {
+                    it.copy(cardRecords=latest.copy(
+                        loadingMore=false,
+                        days=CardDays.groups(res.history,System.currentTimeMillis()),
+                        reachedEnd=res.history.reachedEnd,
+                        stats=computeStats(res.history,latest.span,latest.includedCategories),
+                        error=res.failure?.let(::message)
+                    ))
+                }
+            } catch(e:CancellationException) {
+                throw e
+            } catch(e:Exception) {
+                if(_state.value.campus.sameCardSession(startedCampus) || _state.value.campus.sameAccountAs(startedCampus)) {
+                    _state.update { it.copy(cardRecords=it.cardRecords.copy(loadingMore=false,error=message(e))) }
+                }
+            }
+        }
+    }
+    fun setSpendSpan(span:SpendSpan) {
+        recordsPrefs.edit().putString("records.statsSpan",span.rawValue).apply()
+        val history=cardHistory
+        val inc=_state.value.cardRecords.includedCategories
+        val readyStats=computeStats(history,span,inc)
+        val needMore=history!=null && !history.hasRead(SpendStats.firstDayNeeded(span,history.todayMillis,TermStart.start(history.todayMillis))) && !history.reachedEnd
+        if(!needMore) {
+            _state.update { it.copy(cardRecords=it.cardRecords.copy(span=span,stats=readyStats,statsLoading=false)) }
+            return
+        }
+        val baseHistory=history ?: return
+        val startedCampus=_state.value.campus
+        if(!startedCampus.configured) {
+            _state.update { it.copy(cardRecords=it.cardRecords.copy(span=span,stats=readyStats,statsLoading=false)) }
+            return
+        }
+        cardRecordsJob?.cancel()
+        _state.update { it.copy(cardRecords=it.cardRecords.copy(span=span,stats=readyStats,loading=false,loadingMore=false,statsLoading=true,error=null)) }
+        cardRecordsJob=viewModelScope.launch {
+            try {
+                val (usedCampus,activeId)=activeCardIdForRecords?.let { startedCampus to it }
+                    ?: withAutoRenew(startedCampus) { campusApi.resolveActiveCardId(it) }.also { activeCardIdForRecords=it.second }
+                if(!_state.value.campus.sameCardSession(usedCampus) && !_state.value.campus.sameAccountAs(usedCampus)) return@launch
+                val targetDay=SpendStats.firstDayNeeded(span,baseHistory.todayMillis,TermStart.start(baseHistory.todayMillis))
+                val res=CardHistory.loadThrough(baseHistory,targetDay) { q ->
+                    campusApi.cardRecords(usedCampus,activeId,q.begin,q.end,q.page,q.pageSize)
+                }
+                if(!_state.value.campus.sameCardSession(usedCampus) && !_state.value.campus.sameAccountAs(usedCampus)) return@launch
+                cardHistory=res.history
+                val latest=_state.value.cardRecords
+                _state.update {
+                    it.copy(cardRecords=latest.copy(
+                        days=CardDays.groups(res.history,System.currentTimeMillis()),
+                        reachedEnd=res.history.reachedEnd,
+                        stats=computeStats(res.history,latest.span,latest.includedCategories),
+                        statsLoading=false,
+                        error=res.failure?.let(::message)
+                    ))
+                }
+            } catch(e:CancellationException) {
+                throw e
+            } catch(e:Exception) {
+                if(_state.value.campus.sameCardSession(startedCampus) || _state.value.campus.sameAccountAs(startedCampus)) {
+                    _state.update { it.copy(cardRecords=it.cardRecords.copy(statsLoading=false,error=message(e))) }
+                }
+            }
+        }
+    }
+    fun toggleSpendCategory(kind:CardRecordKind) {
+        if(kind==CardRecordKind.TOP_UP) return
+        val cur=_state.value.cardRecords.includedCategories
+        if(kind in cur && cur.size<=1) {
+            notice("至少保留一个统计分类")
+            return
+        }
+        val next=if(kind in cur) cur-kind else cur+kind
+        saveIncludedCategories(next)
+        val span=_state.value.cardRecords.span
+        _state.update { it.copy(cardRecords=it.cardRecords.copy(includedCategories=next,stats=computeStats(cardHistory,span,next))) }
+    }
+    override fun onCleared() { cardRecordsJob?.cancel(); transport.disconnect(); super.onCleared() }
 }
 
 fun message(e:Throwable):String = when(e) {

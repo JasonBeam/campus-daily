@@ -124,10 +124,16 @@ class LaundryCheckout(private val api:LaundryApi,private val storage:CheckoutSto
     }
 }
 
+const val UJING_APP_PACKAGE = "com.midea.vm.washer"
+const val UJING_APP_HOME_URI = "ujing://index"
+
 sealed class PaymentDestination { data object Query:PaymentDestination(); data class Checkout(val url:String):PaymentDestination(); data class Signed(val value:String):PaymentDestination() }
 fun mayOpenPendingPayment(record:CheckoutRecord?,account:UjingAccount?,accountId:String,orderId:String):Boolean =
     account?.id==accountId && record?.accountId==accountId && record.orderId==orderId &&
         record.stage==CheckoutStage.PAYMENT_REQUESTED && record.order?.unpaid==true
+fun mayOpenUjingAppForPayment(record:CheckoutRecord?,account:UjingAccount?):Boolean =
+    account!=null && record!=null && record.accountId==account.id && !record.orderId.isNullOrBlank() &&
+        record.order?.unpaid==true && record.stage in setOf(CheckoutStage.CREATED,CheckoutStage.PAYMENT_REQUESTED)
 object PaymentPolicy {
     private fun query(uri:URI):Map<String,String> {
         val pairs=uri.rawQuery.orEmpty().split('&').filter(String::isNotEmpty).map { val p=it.split('=',limit=2); URLDecoder.decode(p[0],"UTF-8") to URLDecoder.decode(p.getOrElse(1){""},"UTF-8") }

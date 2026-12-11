@@ -2,6 +2,9 @@ package com.beamjason.xiaorichang.net
 
 import com.beamjason.xiaorichang.core.WaterProtocol
 import com.beamjason.xiaorichang.core.secureRandomWaterSuffix
+import com.beamjason.xiaorichang.data.CardRecord
+import com.beamjason.xiaorichang.data.CardRecordPage
+import com.beamjason.xiaorichang.data.parseYuanToFen
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URL
@@ -51,6 +54,67 @@ data class CampusWebSession(val state:JSONObject,val cardId:String,val ownerId:S
 }
 
 open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->Any)?=null) {
+    open suspend fun exchangeTicket(
+        ticket: String,
+        areaCode: String = SchoolEndpoints.DEFAULT_AREACODE,
+        userAgent: String = SchoolEndpoints.DEFAULT_USER_AGENT,
+        previous: CampusConfig? = null
+    ): CampusConfig = withContext(Dispatchers.IO) {
+        require(ticket.isNotBlank() && areaCode.isNotBlank()) { "校园卡票据无效" }
+        val resolvedArea = areaCode.trim()
+        require(resolvedArea.matches(Regex("[A-Za-z0-9_-]{1,32}"))) { "校园区域标识无效" }
+        val resolvedUa = userAgent.ifBlank { SchoolEndpoints.DEFAULT_USER_AGENT }
+        val login = postWithoutSession(
+            path = "/ykt-mini/verify/csalogintoken/${WaterProtocol.encodeForm(resolvedArea)}",
+            payload = JSONObject().put("ticket", ticket),
+            userAgent = resolvedUa
+        ) as? JSONObject ?: error("校园卡登录响应格式异常")
+        val isBind = login.jsonText("isbind").trim()
+        if (isBind != "1") {
+            throw CampusServiceRejectedException("notBound", "请先在学校官方页面绑定校园卡")
+        }
+        val syscustid = login.jsonText("syscustid").trim()
+        val token = login.jsonText("token").trim()
+        require(syscustid.isNotBlank() && token.isNotBlank()) { "校园卡登录响应缺失身份字段" }
+
+        val draft = CampusConfig(
+            syscustid = syscustid,
+            token = token,
+            areaCode = resolvedArea,
+            timestamp = login.jsonText("timestamp").trim().ifBlank { previous?.timestamp.orEmpty() },
+            userAgent = resolvedUa,
+            campusVersion = previous?.campusVersion?.ifBlank { SchoolEndpoints.ECYKT_VERSION } ?: SchoolEndpoints.ECYKT_VERSION
+        )
+        val cards = call(
+            "/ykt-mini/api/customer/getSysBindCustInfo",
+            draft,
+            JSONObject()
+                .put("areacode", draft.areaCode)
+                .put("version", draft.campusVersion)
+                .put("appid", SchoolEndpoints.ECYKT_APP_ID)
+        ) as? JSONArray ?: error("校园卡列表格式异常")
+        val list = (0 until cards.length()).map { cards.getJSONObject(it) }
+        val preferredUnion = previous?.cardUnionId?.takeIf { it.isNotBlank() }
+        val card = (preferredUnion?.let { uid -> list.firstOrNull { it.jsonText("custunionid").trim() == uid } })
+            ?: list.firstOrNull()
+            ?: throw CampusServiceRejectedException("noCard", "这个账号还没有绑定校园卡")
+        val custid = card.jsonText("custid").trim()
+        val cardOwner = card.jsonText("syscustid").trim()
+        require(custid.isNotBlank() && custid.length <= 8192 && custid.none(Char::isISOControl)) { "校园卡编号缺失" }
+        require(cardOwner.isEmpty() || cardOwner == syscustid) { "校园卡账号不匹配，请重新登录" }
+        val unionId = card.jsonText("custunionid").trim()
+        require(unionId.length <= 8192 && unionId.none(Char::isISOControl)) { "校园卡标识异常" }
+        val sameCard = previous != null && preferredUnion != null && unionId == preferredUnion
+        draft.copy(
+            custid = custid,
+            cardUnionId = unionId,
+            dorm = if (sameCard) previous?.dorm.orEmpty() else "",
+            buildingId = if (sameCard) previous?.buildingId.orEmpty() else "",
+            meterId = if (sameCard) previous?.meterId.orEmpty() else "",
+            portalDormAddress = if (sameCard) previous?.portalDormAddress.orEmpty() else ""
+        )
+    }
+
     suspend fun webSession(c:CampusConfig):CampusWebSession = withContext(Dispatchers.IO) {
         val login=call("/ykt-mini/api/customer/loginBySysId",c,JSONObject().put("areacode",c.areaCode)
             .put("version",c.campusVersion).put("appid","wx7077a0b57d156efe").put("redirect","/recharge?isbind=1")) as? JSONObject ?: error("学校身份格式异常")
@@ -95,7 +159,9 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
         val login=try { call("/ykt-mini/api/customer/loginBySysId", c, JSONObject()
             .put("areacode", c.areaCode).put("version", c.campusVersion)
             .put("appid", "wx7077a0b57d156efe").put("redirect", "/recharge?isbind=1")) as? JSONObject
-        } catch(e:CancellationException){throw e}catch(_:Exception){null}
+        } catch(e:CancellationException){throw e}
+          catch(e:CampusSessionExpiredException){throw e}
+          catch(_:Exception){null}
         currentCoroutineContext().ensureActive()
         login?.optString("syscustid")?.takeIf {it.isNotBlank()}?.let {balanceId=it}
         var cardId = c.custid
@@ -143,6 +209,94 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
             val reusableCustId=freshCustId.takeIf { it.isNotBlank() && it!=c.custid && c.cardUnionId.isNotBlank() }
             ShowerBalanceRead(balanceText(raw), reusableCustId)
         }
+    }
+
+    /**
+     * 通过 `getSysBindCustInfo` 验证校园登录会话有效并解析当前有效 custid
+     * （`card/getRecordList` 在会话失效时可能静默返回空）。
+     */
+    suspend fun resolveActiveCardId(c: CampusConfig): String = withContext(Dispatchers.IO) {
+        validate(c)
+        val cards = call(
+            "/ykt-mini/api/customer/getSysBindCustInfo",
+            c,
+            JSONObject().put("areacode", c.areaCode).put("version", c.campusVersion)
+                .put("appid", "wx7077a0b57d156efe")
+        ) as? JSONArray ?: error("校园卡列表格式异常")
+        val list = (0 until cards.length()).map { cards.getJSONObject(it) }
+        val card = (if (c.cardUnionId.isNotBlank()) list.singleOrNull { scalarText(it.opt("custunionid")) == c.cardUnionId } else null)
+            ?: list.singleOrNull { scalarText(it.opt("custid")) == c.custid }
+            ?: list.singleOrNull()
+            ?: error("请在学校页面确认要使用的校园卡")
+        val id = scalarText(card.opt("custid")).orEmpty()
+        val owner = scalarText(card.opt("syscustid"))
+        require(id.isNotBlank() && (owner == null || owner == c.syscustid)) {
+            "校园卡账号不匹配，请重新登录"
+        }
+        id
+    }
+
+    /**
+     * 只读读取校园卡流水一页（`/ykt-mini/card/getRecordList`），日期格式 `yyyyMMdd`。
+     */
+    suspend fun cardRecords(
+        c: CampusConfig,
+        custid: String,
+        begin: String,
+        end: String,
+        page: Int = 1,
+        pageSize: Int = 50
+    ): CardRecordPage = withContext(Dispatchers.IO) {
+        validate(c)
+        require(custid.isNotBlank() && custid.length <= 8192 && custid.none(Char::isISOControl)) { "校园卡标识无效" }
+        require(begin.matches(Regex("[0-9]{8}")) && end.matches(Regex("[0-9]{8}"))) { "查询日期格式无效" }
+        require(page >= 1 && pageSize in 1..100) { "分页参数无效" }
+        val payload = JSONObject()
+            .put("custid", custid)
+            .put("begin", begin)
+            .put("end", end)
+            .put("datetype", 1)
+            .put("pageNum", page)
+            .put("pageSize", pageSize)
+            .put("dcflag", "")
+            .put("address", "")
+        val data = call("/ykt-mini/card/getRecordList", c, payload) as? JSONObject
+            ?: error("消费记录格式异常")
+        val rowsArr = data.optJSONArray("rows") ?: error("消费记录缺少 rows 字段")
+        require(rowsArr.length() <= 500) { "消费记录数量异常" }
+        val rows = (0 until rowsArr.length()).map { i ->
+            val row = rowsArr.getJSONObject(i)
+            val amountRaw = scalarText(row.opt("amount")) ?: error("消费记录金额缺失")
+            val amountFen = parseYuanToFen(amountRaw)
+            val balanceFen = scalarText(row.opt("balance"))?.let { runCatching { parseYuanToFen(it) }.getOrNull() }
+            val date = scalarText(row.opt("transdate")) ?: scalarText(row.opt("accdate")) ?: ""
+            val time = scalarText(row.opt("transtime")) ?: scalarText(row.opt("acctime")) ?: ""
+            val title = scalarText(row.opt("transname")) ?: ""
+            val direction = scalarText(row.opt("dcflag"))
+            val voucher = parseVoucher(row.opt("voucherno"))
+            CardRecord(date, time, title, amountFen, balanceFen, direction, voucher)
+        }
+        val total = when (val t = data.opt("total")) {
+            is Int -> t
+            is Long -> t.toInt()
+            is String -> t.trim().toIntOrNull()
+            else -> null
+        }
+        CardRecordPage(total, rows)
+    }
+
+    private fun scalarText(value: Any?): String? = when (value) {
+        null, JSONObject.NULL -> null
+        is String -> value
+        is Number -> value.toString()
+        else -> null
+    }
+
+    private fun parseVoucher(value: Any?): String? = when (value) {
+        is String -> value.takeIf { it.isNotEmpty() }
+        is Int -> value.toString()
+        is Long -> value.toString()
+        else -> null
     }
 
     private fun balanceText(data:Any):String {
@@ -204,11 +358,37 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
         }
     }
 
+    private suspend fun postWithoutSession(path:String, payload:JSONObject, userAgent:String):Any {
+        currentCoroutineContext().ensureActive()
+        schoolReader?.let { reader ->
+            val value = reader(path, payload)
+            currentCoroutineContext().ensureActive()
+            return value
+        }
+        val conn=(URL("https://ecykt.gdbtu.edu.cn$path").openConnection() as HttpsURLConnection).apply {
+            instanceFollowRedirects=false; requestMethod="POST"; connectTimeout=12000; readTimeout=18000
+            setRequestProperty("Content-Type","application/json"); setRequestProperty("Accept","application/json")
+            setRequestProperty("Origin","https://ecykt.gdbtu.edu.cn")
+            setRequestProperty("User-Agent",userAgent.ifBlank{SchoolEndpoints.DEFAULT_USER_AGENT})
+            doOutput=true
+        }
+        return try {
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            if(conn.responseCode in listOf(401,403)) throw java.io.IOException("校园服务暂时拒绝访问")
+            require(conn.responseCode==200) { "校园服务暂时无法连接" }
+            val body=conn.inputStream.use { it.readLimited(1_048_576) }
+            currentCoroutineContext().ensureActive()
+            parseCampusEnvelope(JSONObject(body.toString(Charsets.UTF_8)), validating = false)
+        } catch(e:Exception){currentCoroutineContext().ensureActive();throw e}
+          finally { conn.disconnect() }
+    }
+
     private suspend fun call(path:String,c:CampusConfig,payload:JSONObject,power:Boolean=false):Any {
         currentCoroutineContext().ensureActive()
         validate(c)
         val allowed=setOf("/ykt-mini/api/customer/getSignData","/ykt-mini/api/customer/loginBySysId",
-            "/ykt-mini/api/customer/getSysBindCustInfo","/ykt-mini/scanpay/getUserBalance","/ykt-mini/api/electricnew/service")
+            "/ykt-mini/api/customer/getSysBindCustInfo","/ykt-mini/scanpay/getUserBalance",
+            "/ykt-mini/api/electricnew/service","/ykt-mini/card/getRecordList")
         require(path in allowed)
         if(!payload.has("syscustid")) payload.put("syscustid",c.syscustid)
         payload.put("acc_token",c.token)
@@ -227,10 +407,11 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
         }
         return try {
             conn.outputStream.use { it.write(payload.toString().toByteArray()) }
-            require(conn.responseCode==200) { if(conn.responseCode in listOf(401,403)) "校园登录已失效，请重新登录" else "校园服务暂时无法连接" }
+            if(conn.responseCode in listOf(401,403)) throw java.io.IOException("校园服务暂时拒绝访问")
+            require(conn.responseCode==200) { "校园服务暂时无法连接" }
             val body=conn.inputStream.use { it.readLimited(1_048_576) }
             currentCoroutineContext().ensureActive()
-            parseCampusEnvelope(JSONObject(body.toString(Charsets.UTF_8)))
+            parseCampusEnvelope(JSONObject(body.toString(Charsets.UTF_8)), validating = path in VALIDATING_PATHS)
         } catch(e:Exception){currentCoroutineContext().ensureActive();throw e}
           finally { conn.disconnect() }
     }
@@ -255,13 +436,30 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
         } finally { conn.disconnect() }
     }
 
-    private fun parseCampusEnvelope(root:JSONObject):Any {
-        require(root.optInt("code",-1)==0) { "校园登录已失效，请重新登录" }
+    private fun parseCampusEnvelope(root:JSONObject, validating:Boolean):Any {
+        val code=when(val raw=root.opt("code")) {
+            is Number -> raw.toLong().toString()
+            is String -> raw.trim()
+            else -> ""
+        }
+        if(code!="0") {
+            if(validating && code=="-1") throw CampusSessionExpiredException("校园登录已失效，请重新登录")
+            val detail=root.jsonText("msg").ifBlank { root.jsonText("message") }.ifBlank { "校园服务暂时无法处理请求" }
+            throw CampusServiceRejectedException(code.ifEmpty { "-1" }, detail)
+        }
         val value=root.opt("data")?.takeUnless { it==JSONObject.NULL } ?: error("校园服务未返回数据")
         return if(value is String && value.trim().startsWith("{")) JSONObject(value) else if(value is String && value.trim().startsWith("[")) JSONArray(value) else value
     }
     private fun validate(c:CampusConfig) { require(c.configured && listOf(c.syscustid,c.token,c.areaCode,c.userAgent).all { it.length<=8192 && it.none { ch -> ch.isISOControl() } }) { "请先登录学校账号" } }
     private fun validate(p:HotWaterProfile) { require(p.secret.isNotBlank() && p.sid.isNotBlank() && p.bleName.isNotBlank() && p.typeId>=0 && p.version>0) }
+
+    companion object {
+        private val VALIDATING_PATHS = setOf(
+            "/ykt-mini/api/customer/loginBySysId",
+            "/ykt-mini/api/customer/getSysBindCustInfo",
+            "/ykt-mini/api/customer/getSignData"
+        )
+    }
 }
 
 internal fun buildSignedWaterCode(fields:Map<String,String>):String {

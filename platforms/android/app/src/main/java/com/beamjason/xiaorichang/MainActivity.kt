@@ -12,6 +12,7 @@ import java.io.File
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.*
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
@@ -35,7 +36,10 @@ import com.beamjason.xiaorichang.ble.mayResumeBleAction
 import com.beamjason.xiaorichang.ui.*
 import com.beamjason.xiaorichang.net.PaymentDestination
 import com.beamjason.xiaorichang.net.ImmediatePolling
+import com.beamjason.xiaorichang.net.SchoolEndpoints
+import com.beamjason.xiaorichang.net.WasherPhotoCodes
 import com.beamjason.xiaorichang.net.mayOpenPendingPayment
+import com.beamjason.xiaorichang.net.mayOpenUjingAppForPayment
 import kotlinx.coroutines.*
 
 class MainActivity:ComponentActivity() {
@@ -117,10 +121,41 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
             activity.startActivity(Intent.createChooser(send,"导出机身关水原始记录"))
         } catch(_:Exception){vm.notice("原始记录暂未生成，请完成现场操作后再导出")}
     }}
-    val cameraLauncher=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { if(it)page="scanner" else vm.notice("需要相机权限才能扫描机身二维码，也可以粘贴二维码链接") }
+    val cameraLauncher=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { if(it)page="scanner" else vm.notice("需要相机权限才能扫描机身二维码，也可以从相册选图或粘贴二维码链接") }
     fun scan() {
         if(state.account==null) {page="laundryLogin";return}
         if(ContextCompat.checkSelfPermission(activity,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED)page="scanner" else cameraLauncher.launch(Manifest.permission.CAMERA)
+    }
+    var decodingWasherPhoto by remember { mutableStateOf(false) }
+    val washerPhotoPicker=rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if(uri==null || decodingWasherPhoto) return@rememberLauncherForActivityResult
+        decodingWasherPhoto=true
+        scope.launch {
+            try {
+                when(val result=scanQrCodesFromImage(activity,uri)) {
+                    is WasherPhotoCodes.One -> {
+                        if(page=="scanner") page="laundry"
+                        vm.scanWasher(result.qr)
+                    }
+                    else -> vm.notice(result.message)
+                }
+            } catch(e:CancellationException) {
+                throw e
+            } catch(e:Exception) {
+                vm.notice(message(e))
+            } finally {
+                decodingWasherPhoto=false
+            }
+        }
+    }
+    fun pickWasherPhoto() {
+        if(state.account==null) {page="laundryLogin";return}
+        if(decodingWasherPhoto) return
+        runCatching {
+            washerPhotoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }.onFailure {
+            vm.notice("未能打开系统相册，可以尝试扫码或粘贴二维码链接")
+        }
     }
     var platformOnlyImport by rememberSaveable {mutableStateOf(false)}
     val importer=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -153,6 +188,19 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
             vm.refreshOrder()
         } catch(e:Exception){vm.notice(message(e))}
     }}
+    var ujingAppInstalled by remember { mutableStateOf(isUjingAppInstalled(activity)) }
+    fun openUjingAppForPayment() {
+        val current=vm.state.value
+        if(current.storageIssue || current.transactionBusy) {
+            vm.notice("当前正在处理订单或加密记录未核对，请稍后再试");return
+        }
+        if(!mayOpenUjingAppForPayment(current.checkout,current.account)) {
+            vm.notice("订单状态已变化，请刷新核对后再付款");return
+        }
+        val result=launchUjingApp(activity)
+        vm.notice(result.message)
+        if(!result.noHandler) vm.refreshOrder()
+    }
     fun payOrder() {vm.payOrder {destination->
         if(destination is PaymentDestination.Checkout){
             val record=vm.state.value.checkout
@@ -236,11 +284,12 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
         }
     }
     LaunchedEffect(Unit) {vm.resume()}
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {scope.launch{updates.check()};vm.resume();laundryReminders.restore();mode=glassMode(activity,glassEnabled)}
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {scope.launch{updates.check()};vm.resume();laundryReminders.restore();mode=glassMode(activity,glassEnabled);ujingAppInstalled=isUjingAppInstalled(activity)}
     LaunchedEffect(page,tab,state.campus.owner,state.water.hasPlatform) {
         if(page=="powerSetup" && state.campus.configured)vm.loadPower()
         if(page=="dorm" && state.campus.configured && state.water.hasPlatform && state.dormSetup.levels.isEmpty())vm.loadDorm()
         if(page=="laundry")vm.refreshWasher()
+        if(tab==1 && page.isBlank() && state.campus.configured)vm.loadCardRecords(false)
         while(isActive) {
             delay(30_000)
             if(!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))continue
@@ -249,16 +298,16 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
         }
     }
     LaunchedEffect(state.message) {state.message?.let {snackbar.showSnackbar(it);vm.notice(null)}}
-    BackHandler(page.isNotBlank()) {page=if(page=="scanner")"laundry" else if(page in setOf("rechargeCard","rechargePower"))"recharge" else ""}
-    if(page=="scanner") {BarcodeCamera(onFound={page="laundry";vm.scanWasher(it)},onClose={page="laundry"},onError=vm::notice);return}
-    val titles=mapOf("water" to "热水洗澡","laundry" to "洗衣机","setup" to "首次配置","dorm" to "宿舍与水控","powerSetup" to "绑定宿舍电表","login" to "连接校园卡","laundryLogin" to "U净登录","recharge" to "校园充值","rechargeCard" to "校园卡充值","rechargePower" to "宿舍电费充值","import" to "导入热水配置","washerSetup" to "常用洗衣机","reminders" to "洗衣提醒","updates" to "版本与更新","advanced" to "故障排查","usage" to "快捷使用")
+    BackHandler(page.isNotBlank()) {if(page=="login") vm.clearLoginError(); page=if(page=="scanner")"laundry" else if(page=="webLogin")"login" else if(page in setOf("rechargeCard","rechargePower"))"recharge" else ""}
+    if(page=="scanner") {BarcodeCamera(onFound={page="laundry";vm.scanWasher(it)},onClose={page="laundry"},onError=vm::notice,onPickPhoto=::pickWasherPhoto,notice=state.message,onDismissNotice={vm.notice(null)});return}
+    val titles=mapOf("water" to "热水洗澡","laundry" to "洗衣机","setup" to "首次配置","dorm" to "宿舍与水控","powerSetup" to "绑定宿舍电表","login" to "连接校园卡","webLogin" to "学校网页登录","laundryLogin" to "U净登录","recharge" to "校园充值","rechargeCard" to "校园卡充值","rechargePower" to "宿舍电费充值","import" to "导入热水配置","washerSetup" to "常用洗衣机","reminders" to "洗衣提醒","updates" to "版本与更新","advanced" to "故障排查","usage" to "快捷使用")
     // WebView draws through Android's native view hierarchy. Do not record its
     // content into the Compose glass backdrop; vendor GPU paths can retain a
     // blank frame while the DOM continues loading normally.
-    val nativeBrowserPage=page in setOf("login","rechargeCard","rechargePower")
+    val nativeBrowserPage=page in setOf("webLogin","rechargeCard","rechargePower")
     Scaffold(containerColor=MaterialTheme.colorScheme.background,contentWindowInsets=WindowInsets.safeDrawing,
-        topBar={CampusHeader(titles[page] ?: listOf("校园生活","最近订单","设备与设置")[tab],large=page.isBlank() && tab!=2,back=if(page.isNotBlank())({page=if(page in setOf("rechargeCard","rechargePower"))"recharge" else ""})else null,settings=if(page.isEmpty() && tab==0)({tab=2})else null,refresh=if(page=="laundry")({vm.refreshWasher()})else null)},
-        bottomBar={RefinedTabBar(tab,{tab=it;page=""},backdrop,if(nativeBrowserPage)GlassMode.SOLID else mode)},
+        topBar={CampusHeader(titles[page] ?: listOf("校园生活","最近订单","设备与设置")[tab],large=page.isBlank() && tab!=2,back=if(page.isNotBlank())({if(page=="login") vm.clearLoginError(); page=if(page=="webLogin")"login" else if(page in setOf("rechargeCard","rechargePower"))"recharge" else ""})else null,settings=if(page.isEmpty() && tab==0)({tab=2})else null,refresh=if(page=="laundry")({vm.refreshWasher()})else null)},
+        bottomBar={RefinedTabBar(tab,{if(page=="login") vm.clearLoginError(); tab=it;page=""},backdrop,if(nativeBrowserPage)GlassMode.SOLID else mode)},
         snackbarHost={SnackbarHost(snackbar)}) {padding ->
         val contentModifier=Modifier.fillMaxSize().then(if(nativeBrowserPage)Modifier else Modifier.layerBackdrop(backdrop))
         Box(contentModifier.background(MaterialTheme.colorScheme.background)) {
@@ -277,14 +326,39 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
             "setup"->SetupScreen(state,padding,::navigate)
             "dorm"->DormScreen(state,padding,vm,{withBle("scan")},::importPlatform,::navigate,onSaved={if(page=="dorm"){tab=0;page=""}})
             "powerSetup"->PowerSetupScreen(state,padding,vm,::navigate)
-            "washerSetup"->WasherSetupScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder),::navigate,::scan)
+            "washerSetup"->WasherSetupScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder),::navigate,::scan,::pickWasherPhoto)
             "laundryLogin"->LaundryLoginScreen(state,padding,vm)
-            "laundry"->LaundryScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder,{vm.refreshOrder()},vm::cancelOrder,::payOrder,vm::createImmediateOrder),::navigate,::scan)
-            "login"->Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(horizontal=12.dp)) {OfficialBrowser(onLogin={value->vm.acceptLogin(value){page=if(value.portalDormAddress.isNotBlank())"dorm" else "setup"}},onError=vm::notice)}
+            "laundry"->LaundryScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder,{vm.refreshOrder()},vm::cancelOrder,::payOrder,vm::createImmediateOrder,if(ujingAppInstalled)::openUjingAppForPayment else null),::navigate,::scan,::pickWasherPhoto)
+            "login"->SchoolLoginScreen(
+                s=state,
+                padding=padding,
+                onLogin={account,password,savePassword->
+                    vm.loginWithPassword(account,password,savePassword) { saved ->
+                        page=if(vm.state.value.water.configured) "" else if(saved.portalDormAddress.isNotBlank()) "dorm" else "setup"
+                    }
+                },
+                onClearSavedPassword=vm::clearSavedPassword,
+                onOpenSchoolSite={
+                    runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(SchoolEndpoints.CAS_SITE_URL))) }
+                        .onFailure { vm.notice("无法打开浏览器，请手动访问学校官网登录") }
+                },
+                onUseWebLogin={ vm.clearLoginError(); page="webLogin" },
+                onDismissError=vm::clearLoginError
+            )
+            "webLogin"->Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(horizontal=12.dp)) {OfficialBrowser(onLogin={value->vm.acceptLogin(value){page=if(vm.state.value.water.configured)"" else if(value.portalDormAddress.isNotBlank())"dorm" else "setup"}},onError=vm::notice)}
             "import"->Page(padding){Group {Text("导入一次热水配置",style=MaterialTheme.typography.titleLarge);Hint("选择开发者提供的平台配置，或你本人的 waterconfig 文件。之后通过学校账号选择自己的宿舍。");ActionButton("选择配置文件",onClick=::import)}}
             else->when(tab) {
-                0->HomeScreen(state,padding,::navigate){vm.refresh(true)}
-                1->OrdersScreen(state,padding,::navigate,{vm.refreshOrder()},vm::cancelOrder,::payOrder)
+                0->HomeScreen(state,padding,::navigate){
+                    if(!state.campus.configured && state.checkout?.orderId==null) vm.notice("请先登录学校账号")
+                    else {
+                        vm.refresh(true)
+                        if(state.checkout?.orderId!=null) vm.refreshOrder(true)
+                    }
+                }
+                1->OrdersScreen(state,padding,::navigate,{
+                    if(state.checkout?.orderId!=null) vm.refreshOrder(true)
+                    if(state.campus.configured) vm.loadCardRecords(true)
+                },vm::cancelOrder,::payOrder,{vm.loadCardRecords(true)},vm::loadMoreCardRecords,vm::setSpendSpan,vm::toggleSpendCategory)
                 else->DevicesScreen(state,padding,::navigate,remindersEnabled,updateState.url!=null,vm::unlockDebtShower){vm.setAllowsDebtShower(it)}
             }
         }
