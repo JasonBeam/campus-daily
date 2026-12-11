@@ -157,6 +157,9 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
     var ujingAppInstalled by remember { mutableStateOf(isUjingAppInstalled(activity)) }
     fun openUjingAppForPayment() {
         val current=vm.state.value
+        if(current.storageIssue || current.transactionBusy) {
+            vm.notice("当前正在处理订单或加密记录未核对，请稍后再试");return
+        }
         if(!mayOpenUjingAppForPayment(current.checkout,current.account)) {
             vm.notice("订单状态已变化，请刷新核对后再付款");return
         }

@@ -714,7 +714,7 @@ private fun LaundryOrderCard(s:CampusUiState,refresh:()->Unit,cancel:()->Unit,pa
             Hint("付款可能启动洗衣机，请先放好衣物并核对金额。")
             ActionButton("前往支付宝",enabled=!s.transactionBusy && !s.storageIssue) { confirm="pay" }
         }
-        if(openUjingApp!=null && r.order?.unpaid==true && r.stage in setOf(CheckoutStage.CREATED,CheckoutStage.PAYMENT_REQUESTED)) {
+        if(openUjingApp!=null && mayOpenUjingAppForPayment(r,s.account)) {
             OutlinedButton({confirm="ujing"},enabled=!s.transactionBusy && !s.storageIssue,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { NativeText("打开 U净 付款（支持微信）") }
         }
         OutlinedButton(refresh,enabled=!s.transactionBusy && r.orderId!=null,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { NativeText(if("orderRefresh" in s.busy) "正在核对…" else "刷新订单状态") }
