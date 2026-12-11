@@ -647,9 +647,20 @@ fun LaundryScreen(s:CampusUiState,padding:PaddingValues,actions:LaundryActions,n
 data class LaundryActions(val select:(SavedWasher)->Unit={},val read:(String)->Unit={},val refresh:()->Unit={},val create:(WasherProgram)->Unit={},val refreshOrder:()->Unit={},val cancel:()->Unit={},val pay:()->Unit={},val createImmediate:(WasherProgram)->Unit={})
 
 @Composable
-fun OrdersScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,refresh:()->Unit,cancel:()->Unit,pay:()->Unit) = Page(padding,spacing=0.dp,top=0.dp) {
+fun OrdersScreen(
+    s:CampusUiState,
+    padding:PaddingValues,
+    navigate:(String)->Unit,
+    refresh:()->Unit,
+    cancel:()->Unit,
+    pay:()->Unit,
+    onRefreshRecords:()->Unit={},
+    onLoadMoreRecords:()->Unit={},
+    onSelectSpan:(SpendSpan)->Unit={},
+    onToggleCategory:(CardRecordKind)->Unit={}
+) = Page(padding,spacing=0.dp,top=0.dp) {
     val r=s.checkout
-    if(r==null && s.waterSession==null)Group {Icon(Icons.Default.History,null,tint=MaterialTheme.colorScheme.onSurfaceVariant);NativeText("还没有使用记录",style=MaterialTheme.typography.titleLarge);Hint("在本 App 使用热水或洗衣后，最近记录会显示在这里。")}
+    if(!s.campus.configured && r==null && s.waterSession==null)Group {Icon(Icons.Default.History,null,tint=MaterialTheme.colorScheme.onSurfaceVariant);NativeText("还没有使用记录",style=MaterialTheme.typography.titleLarge);Hint("在本 App 使用热水或洗衣后，最近记录会显示在这里。")}
     if(r!=null){
         FormLabel("最近洗衣订单")
         Surface(onClick={navigate("laundry")},shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surface){
@@ -670,6 +681,16 @@ fun OrdersScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,r
             }
         }
     }
+    if(r!=null || s.waterSession!=null) Spacer(Modifier.height(17.dp))
+    CardRecordsSection(
+        configured=s.campus.configured,
+        state=s.cardRecords,
+        onLogin={navigate("login")},
+        onRefresh=onRefreshRecords,
+        onLoadMore=onLoadMoreRecords,
+        onSelectSpan=onSelectSpan,
+        onToggleCategory=onToggleCategory
+    )
 }
 
 @Composable
