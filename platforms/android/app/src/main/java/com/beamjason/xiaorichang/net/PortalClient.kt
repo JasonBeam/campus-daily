@@ -10,6 +10,9 @@ class CampusSessionExpiredException(message: String = "校园登录已失效，�
 /** Thrown when the school service returned a definite business rejection (not a transient network error). */
 class CampusServiceRejectedException(val code: String, message: String) : IllegalStateException(message)
 
+/** Thrown when the portal gateway rejects a request with HTTP 401/403 without a JSON envelope. */
+class PortalHttpRejectedException(val status: Int, message: String = "门户服务暂时拒绝访问") : IOException(message)
+
 data class ECardEntry(val ticket: String, val areaCode: String)
 
 /**
@@ -20,13 +23,13 @@ open class PortalClient(private val transport: RawHttpTransport = DefaultRawHttp
     /** Reads `getMyInfo.gydz` (registered dorm address). */
     open suspend fun dormAddress(token: PortalToken): String? {
         val data = get("/portalData/v2/personalData/getMyInfo", token)
-        return data.optString("gydz").trim().takeIf { it.isNotEmpty() }
+        return data.jsonText("gydz").trim().takeIf { it.isNotEmpty() }
     }
 
     /** Reads `getMyECard.pcUrl` carrying a fresh single-use CAS ticket for ecykt. */
     open suspend fun eCardEntry(token: PortalToken): ECardEntry {
         val data = get("/portal-api/v2/personalData/getMyECard", token)
-        val pcUrl = data.optString("pcUrl").trim()
+        val pcUrl = data.jsonText("pcUrl").trim()
         val uri = runCatching { URI(pcUrl) }.getOrNull()
         if (uri == null || !uri.scheme.equals("https", ignoreCase = true) ||
             !uri.host.equals(SchoolEndpoints.ECYKT_HOST, ignoreCase = true)
@@ -55,7 +58,7 @@ open class PortalClient(private val transport: RawHttpTransport = DefaultRawHttp
             )
         )
         if (response.status == 401 || response.status == 403) {
-            throw IOException("门户服务暂时拒绝访问")
+            throw PortalHttpRejectedException(response.status)
         }
         if (response.status != 200) {
             throw IOException("校园门户暂时无法连接")
@@ -73,7 +76,7 @@ open class PortalClient(private val transport: RawHttpTransport = DefaultRawHttp
             "" -> throw IOException("校园门户响应格式异常")
             else -> throw CampusServiceRejectedException(
                 code = code,
-                message = root.optString("message").takeIf { it.isNotBlank() } ?: "校园门户请求未通过"
+                message = root.jsonText("message").takeIf { it.isNotBlank() } ?: "校园门户请求未通过"
             )
         }
         return root.optJSONObject("data") ?: throw IOException("校园门户未返回数据")

@@ -58,25 +58,26 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
     ): CampusConfig = withContext(Dispatchers.IO) {
         require(ticket.isNotBlank() && areaCode.isNotBlank()) { "校园卡票据无效" }
         val resolvedArea = areaCode.trim()
+        require(resolvedArea.matches(Regex("[A-Za-z0-9_-]{1,32}"))) { "校园区域标识无效" }
         val resolvedUa = userAgent.ifBlank { SchoolEndpoints.DEFAULT_USER_AGENT }
         val login = postWithoutSession(
             path = "/ykt-mini/verify/csalogintoken/${WaterProtocol.encodeForm(resolvedArea)}",
             payload = JSONObject().put("ticket", ticket),
             userAgent = resolvedUa
         ) as? JSONObject ?: error("校园卡登录响应格式异常")
-        val isBind = login.opt("isbind")?.toString()?.trim()
+        val isBind = login.jsonText("isbind").trim()
         if (isBind != "1") {
             throw CampusServiceRejectedException("notBound", "请先在学校官方页面绑定校园卡")
         }
-        val syscustid = login.optString("syscustid").trim()
-        val token = login.optString("token").trim()
+        val syscustid = login.jsonText("syscustid").trim()
+        val token = login.jsonText("token").trim()
         require(syscustid.isNotBlank() && token.isNotBlank()) { "校园卡登录响应缺失身份字段" }
 
         val draft = CampusConfig(
             syscustid = syscustid,
             token = token,
             areaCode = resolvedArea,
-            timestamp = login.optString("timestamp").ifBlank { previous?.timestamp.orEmpty() },
+            timestamp = login.jsonText("timestamp").trim().ifBlank { previous?.timestamp.orEmpty() },
             userAgent = resolvedUa,
             campusVersion = previous?.campusVersion?.ifBlank { SchoolEndpoints.ECYKT_VERSION } ?: SchoolEndpoints.ECYKT_VERSION
         )
@@ -90,16 +91,16 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
         ) as? JSONArray ?: error("校园卡列表格式异常")
         val list = (0 until cards.length()).map { cards.getJSONObject(it) }
         val preferredUnion = previous?.cardUnionId?.takeIf { it.isNotBlank() }
-        val card = (preferredUnion?.let { uid -> list.firstOrNull { it.optString("custunionid") == uid } })
+        val card = (preferredUnion?.let { uid -> list.firstOrNull { it.jsonText("custunionid").trim() == uid } })
             ?: list.firstOrNull()
             ?: throw CampusServiceRejectedException("noCard", "这个账号还没有绑定校园卡")
-        val custid = card.optString("custid").trim()
-        require(custid.isNotBlank()) { "校园卡编号缺失" }
-        val unionId = card.optString("custunionid").trim().ifBlank { preferredUnion.orEmpty() }
-        val sameCard = previous != null && (
-            (preferredUnion != null && unionId == preferredUnion) ||
-                (preferredUnion == null && previous.areaCode == resolvedArea)
-            )
+        val custid = card.jsonText("custid").trim()
+        val cardOwner = card.jsonText("syscustid").trim()
+        require(custid.isNotBlank() && custid.length <= 8192 && custid.none(Char::isISOControl)) { "校园卡编号缺失" }
+        require(cardOwner.isEmpty() || cardOwner == syscustid) { "校园卡账号不匹配，请重新登录" }
+        val unionId = card.jsonText("custunionid").trim()
+        require(unionId.length <= 8192 && unionId.none(Char::isISOControl)) { "校园卡标识异常" }
+        val sameCard = previous != null && preferredUnion != null && unionId == preferredUnion
         draft.copy(
             custid = custid,
             cardUnionId = unionId,
@@ -281,11 +282,11 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
         }
         return try {
             conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-            if(conn.responseCode in listOf(401,403)) throw CampusSessionExpiredException("校园登录已失效，请重新登录")
+            if(conn.responseCode in listOf(401,403)) throw java.io.IOException("校园服务暂时拒绝访问")
             require(conn.responseCode==200) { "校园服务暂时无法连接" }
             val body=conn.inputStream.use { it.readLimited(1_048_576) }
             currentCoroutineContext().ensureActive()
-            parseCampusEnvelope(JSONObject(body.toString(Charsets.UTF_8)))
+            parseCampusEnvelope(JSONObject(body.toString(Charsets.UTF_8)), validating = false)
         } catch(e:Exception){currentCoroutineContext().ensureActive();throw e}
           finally { conn.disconnect() }
     }
@@ -313,11 +314,11 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
         }
         return try {
             conn.outputStream.use { it.write(payload.toString().toByteArray()) }
-            if(conn.responseCode in listOf(401,403)) throw CampusSessionExpiredException("校园登录已失效，请重新登录")
+            if(conn.responseCode in listOf(401,403)) throw java.io.IOException("校园服务暂时拒绝访问")
             require(conn.responseCode==200) { "校园服务暂时无法连接" }
             val body=conn.inputStream.use { it.readLimited(1_048_576) }
             currentCoroutineContext().ensureActive()
-            parseCampusEnvelope(JSONObject(body.toString(Charsets.UTF_8)))
+            parseCampusEnvelope(JSONObject(body.toString(Charsets.UTF_8)), validating = path in VALIDATING_PATHS)
         } catch(e:Exception){currentCoroutineContext().ensureActive();throw e}
           finally { conn.disconnect() }
     }
@@ -342,13 +343,30 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
         } finally { conn.disconnect() }
     }
 
-    private fun parseCampusEnvelope(root:JSONObject):Any {
-        if(root.optInt("code",-1)!=0) throw CampusSessionExpiredException("校园登录已失效，请重新登录")
+    private fun parseCampusEnvelope(root:JSONObject, validating:Boolean):Any {
+        val code=when(val raw=root.opt("code")) {
+            is Number -> raw.toLong().toString()
+            is String -> raw.trim()
+            else -> ""
+        }
+        if(code!="0") {
+            if(validating && code=="-1") throw CampusSessionExpiredException("校园登录已失效，请重新登录")
+            val detail=root.jsonText("msg").ifBlank { root.jsonText("message") }.ifBlank { "校园服务暂时无法处理请求" }
+            throw CampusServiceRejectedException(code.ifEmpty { "-1" }, detail)
+        }
         val value=root.opt("data")?.takeUnless { it==JSONObject.NULL } ?: error("校园服务未返回数据")
         return if(value is String && value.trim().startsWith("{")) JSONObject(value) else if(value is String && value.trim().startsWith("[")) JSONArray(value) else value
     }
     private fun validate(c:CampusConfig) { require(c.configured && listOf(c.syscustid,c.token,c.areaCode,c.userAgent).all { it.length<=8192 && it.none { ch -> ch.isISOControl() } }) { "请先登录学校账号" } }
     private fun validate(p:HotWaterProfile) { require(p.secret.isNotBlank() && p.sid.isNotBlank() && p.bleName.isNotBlank() && p.typeId>=0 && p.version>0) }
+
+    companion object {
+        private val VALIDATING_PATHS = setOf(
+            "/ykt-mini/api/customer/loginBySysId",
+            "/ykt-mini/api/customer/getSysBindCustInfo",
+            "/ykt-mini/api/customer/getSignData"
+        )
+    }
 }
 
 fun amount(raw:Any?):String {

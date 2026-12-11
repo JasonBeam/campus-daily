@@ -5,18 +5,23 @@ import com.beamjason.xiaorichang.net.CampusConfig
 import com.beamjason.xiaorichang.net.CampusServiceRejectedException
 import com.beamjason.xiaorichang.net.CampusSessionExpiredException
 import com.beamjason.xiaorichang.net.CasLoginClient
+import com.beamjason.xiaorichang.net.ECardEntry
 import com.beamjason.xiaorichang.net.PortalClient
 import com.beamjason.xiaorichang.net.PortalDormAddress
+import com.beamjason.xiaorichang.net.PortalHttpRejectedException
 import com.beamjason.xiaorichang.net.PortalToken
 import com.beamjason.xiaorichang.net.SchoolAccount
 import com.beamjason.xiaorichang.net.SchoolEndpoints
 import com.beamjason.xiaorichang.net.SchoolLoginFailure
 import com.beamjason.xiaorichang.security.SecureStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicLong
 
 interface CredentialStore {
     fun get(name: String): ByteArray?
@@ -56,6 +61,7 @@ class SchoolSessionRenewer(
     private val nowMs: () -> Long = System::currentTimeMillis
 ) {
     private val authMutex = Mutex()
+    private val credentialGeneration = AtomicLong(0L)
     private val random = SecureRandom()
 
     fun savedAccount(): SchoolAccount? = readJson(KEY_ACCOUNT)?.let(SchoolAccount::read)
@@ -64,12 +70,16 @@ class SchoolSessionRenewer(
 
     /**
      * Direct CAS password login + immediate exchange for a live ecykt [CampusConfig].
+     *
+     * When [beforePersist] is supplied, it runs under [authMutex] before new credentials are
+     * written to [store] so callers can verify transaction locks and persist app settings first.
      */
     suspend fun loginWithPassword(
         rawAccount: String,
         password: String,
         savePassword: Boolean,
-        previousCampus: CampusConfig? = null
+        previousCampus: CampusConfig? = null,
+        beforePersist: (suspend (DirectLoginResult) -> Unit)? = null
     ): DirectLoginResult = authMutex.withLock {
         val account = rawAccount.trim()
         require(account.isNotEmpty() && password.isNotEmpty()) { "请输入学号和密码" }
@@ -79,17 +89,19 @@ class SchoolSessionRenewer(
         val entry = portalClient.eCardEntry(token)
         val dormRaw = runCatching { portalClient.dormAddress(token) }.getOrNull()
         val ua = previousCampus?.userAgent?.takeIf { it.isNotBlank() } ?: SchoolEndpoints.DEFAULT_USER_AGENT
+        // Do not pass previousCampus into exchangeTicket during an explicit login;
+        // commitCampusLogin decides whether the newly authenticated user matches the prior person.
         val base = campusClient.exchangeTicket(
             ticket = entry.ticket,
             areaCode = entry.areaCode,
             userAgent = ua,
-            previous = previousCampus
+            previous = null
         )
-        val portalDorm = dormRaw?.takeIf { it.isNotBlank() } ?: base.portalDormAddress
+        val portalDorm = dormRaw?.takeIf { it.isNotBlank() }.orEmpty()
         val shortDorm = PortalDormAddress.parse(portalDorm)?.shortRoom.orEmpty()
         val finalCampus = base.copy(
             portalDormAddress = portalDorm,
-            dorm = base.dorm.ifBlank { shortDorm }
+            dorm = shortDorm
         )
 
         val storedAccount = SchoolAccount(
@@ -98,13 +110,16 @@ class SchoolSessionRenewer(
             paused = false,
             unansweredAtMs = null
         )
+        val result = DirectLoginResult(campus = finalCampus, account = storedAccount)
+        beforePersist?.invoke(result)
+        credentialGeneration.incrementAndGet()
         runCatching {
             writeJson(KEY_PORTAL_TOKEN, token.json())
             writeJson(KEY_ACCOUNT, storedAccount.json())
         }.onFailure {
             throw SchoolLoginFailure.CannotSave()
         }
-        DirectLoginResult(campus = finalCampus, account = storedAccount)
+        result
     }
 
     /**
@@ -118,37 +133,64 @@ class SchoolSessionRenewer(
         currentCampus: () -> CampusConfig,
         onRenewed: (CampusConfig) -> Unit
     ): RenewOutcome = authMutex.withLock {
+        val gen = credentialGeneration.get()
         val latest = currentCampus()
-        if (latest.configured && (latest.token != expiredCampus.token || latest.syscustid != expiredCampus.syscustid)) {
+        if (!latest.configured) return RenewOutcome.NeedsLogin
+        if (latest.token != expiredCampus.token || latest.syscustid != expiredCampus.syscustid) {
             return RenewOutcome.Renewed(latest)
         }
 
         val now = nowMs()
         val ua = latest.userAgent.ifBlank { SchoolEndpoints.DEFAULT_USER_AGENT }
         val portalToken = savedPortalToken()
+        var portalNoAnswer: Exception? = null
         if (portalToken != null && portalToken.isUsableAt(now)) {
-            try {
-                val fresh = exchangePortalToken(portalToken, ua, latest)
-                // Portal worked again: lift any previous no-answer hold.
-                savedAccount()?.takeIf { it.unansweredAtMs != null }?.let { acc ->
-                    runCatching { writeJson(KEY_ACCOUNT, acc.copy(unansweredAtMs = null).json()) }
-                }
-                onRenewed(fresh)
-                return RenewOutcome.Renewed(fresh)
+            val entry = try {
+                portalClient.eCardEntry(portalToken)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: CampusSessionExpiredException) {
                 // Portal token is dead; fall through to saved password if available.
+                null
+            } catch (e: PortalHttpRejectedException) {
+                // Bare HTTP 401/403 from portal gateway: allow one saved-password attempt (with 6h hold).
+                portalNoAnswer = e
+                null
             } catch (_: CampusServiceRejectedException) {
                 return RenewOutcome.NeedsLogin
             } catch (e: Exception) {
                 // Transient network error while portal token is still valid: do not spend a password attempt.
                 return RenewOutcome.Failed(e)
             }
+            if (entry != null) {
+                return try {
+                    val fresh = exchangeCardTicket(entry, ua, latest)
+                    if (credentialGeneration.get() != gen || currentCampus() != latest) {
+                        return RenewOutcome.NeedsLogin
+                    }
+                    onRenewed(fresh)
+                    // Portal worked again: lift any previous no-answer hold.
+                    savedAccount()?.takeIf { it.unansweredAtMs != null }?.let { acc ->
+                        runCatching { writeJson(KEY_ACCOUNT, acc.copy(unansweredAtMs = null).json()) }
+                    }
+                    RenewOutcome.Renewed(fresh)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: CampusSessionExpiredException) {
+                    RenewOutcome.NeedsLogin
+                } catch (_: CampusServiceRejectedException) {
+                    RenewOutcome.NeedsLogin
+                } catch (e: Exception) {
+                    RenewOutcome.Failed(e)
+                }
+            }
         }
 
-        val saved = savedAccount() ?: return RenewOutcome.NeedsLogin
-        val savedPassword = saved.automaticPassword(now) ?: return RenewOutcome.NeedsLogin
+        val saved = savedAccount()
+        val savedPassword = saved?.automaticPassword(now)
+        if (saved == null || savedPassword == null) {
+            return portalNoAnswer?.let { RenewOutcome.Failed(it) } ?: RenewOutcome.NeedsLogin
+        }
         val visitorId = getOrCreateLoginDeviceId() ?: return RenewOutcome.Failed(SchoolLoginFailure.CannotSave())
 
         // Record hold BEFORE the password leaves the device so an unanswered attempt cools down for 6h.
@@ -160,11 +202,13 @@ class SchoolSessionRenewer(
         val freshToken = try {
             casClient.login(account = saved.account, password = savedPassword, visitorId = visitorId)
         } catch (e: CancellationException) {
-            // Cancelled before completion -> keep hold if password may already have been sent.
+            // CasLoginClient turns post-POST cancellation into NoAnswer; reaching here means
+            // the password never left the device, so lift the hold before propagating cancellation.
+            withContext(NonCancellable) { liftHoldIfUnchanged(heldAccount, sentAt) }
             throw e
         } catch (e: SchoolLoginFailure.Offline) {
             liftHoldIfUnchanged(heldAccount, sentAt)
-            return RenewOutcome.Failed(e)
+            return RenewOutcome.Failed(portalNoAnswer ?: e)
         } catch (e: SchoolLoginFailure.NoAnswer) {
             // Keep the 6h hold written before sending.
             return RenewOutcome.Failed(e)
@@ -176,16 +220,26 @@ class SchoolSessionRenewer(
             return RenewOutcome.Failed(e)
         }
 
+        if (credentialGeneration.get() != gen || savedAccount()?.account != saved.account) {
+            return RenewOutcome.NeedsLogin
+        }
         // Persist the newly minted portal token right away so subsequent retries do not re-send the password.
         runCatching { writeJson(KEY_PORTAL_TOKEN, freshToken.json()) }
 
         return try {
-            val freshCampus = exchangePortalToken(freshToken, ua, latest)
-            liftHoldIfUnchanged(heldAccount, sentAt)
+            val entry = portalClient.eCardEntry(freshToken)
+            val freshCampus = exchangeCardTicket(entry, ua, latest)
+            if (credentialGeneration.get() != gen || currentCampus() != latest) {
+                return RenewOutcome.NeedsLogin
+            }
             onRenewed(freshCampus)
+            liftHoldIfUnchanged(heldAccount, sentAt)
             RenewOutcome.Renewed(freshCampus)
         } catch (e: CancellationException) {
             throw e
+        } catch (_: CampusSessionExpiredException) {
+            pauseAccountIfUnchanged(heldAccount)
+            RenewOutcome.NeedsLogin
         } catch (_: CampusServiceRejectedException) {
             pauseAccountIfUnchanged(heldAccount)
             RenewOutcome.NeedsLogin
@@ -195,33 +249,44 @@ class SchoolSessionRenewer(
     }
 
     /** Clears only the saved password while keeping the masked account label if present. */
-    fun clearSavedPassword(): SchoolAccount? {
-        val current = savedAccount() ?: return null
+    suspend fun clearSavedPassword(): SchoolAccount? = authMutex.withLock {
+        val current = savedAccount() ?: return@withLock null
         val updated = current.copy(password = null, paused = false, unansweredAtMs = null)
         writeJson(KEY_ACCOUNT, updated.json())
-        return updated
+        credentialGeneration.incrementAndGet()
+        updated
     }
 
-    /** Called after a WebView login so stale saved passwords from a different login are never reused. */
-    fun onWebLoginSuccess() {
+    /**
+     * Runs a WebView login commit serialized with renewal and clears stale saved credentials
+     * (including passwordless account metadata) once committed.
+     */
+    suspend fun <T> runWebLogin(commit: suspend () -> T): T = authMutex.withLock {
+        val result = commit()
+        credentialGeneration.incrementAndGet()
         runCatching { store.remove(KEY_PORTAL_TOKEN) }
-        val current = savedAccount() ?: return
-        if (!current.password.isNullOrEmpty() || current.paused || current.unansweredAtMs != null) {
-            runCatching { store.remove(KEY_ACCOUNT) }
-        }
+        runCatching { store.remove(KEY_ACCOUNT) }
+        result
     }
 
-    fun clearAllCredentials() {
+    /** Called after a WebView login so stale saved credentials from a different login are never reused. */
+    suspend fun onWebLoginSuccess() = authMutex.withLock {
+        credentialGeneration.incrementAndGet()
+        runCatching { store.remove(KEY_PORTAL_TOKEN) }
+        runCatching { store.remove(KEY_ACCOUNT) }
+    }
+
+    suspend fun clearAllCredentials() = authMutex.withLock {
+        credentialGeneration.incrementAndGet()
         runCatching { store.remove(KEY_ACCOUNT) }
         runCatching { store.remove(KEY_PORTAL_TOKEN) }
     }
 
-    private suspend fun exchangePortalToken(
-        token: PortalToken,
+    private suspend fun exchangeCardTicket(
+        entry: ECardEntry,
         userAgent: String,
         previous: CampusConfig
     ): CampusConfig {
-        val entry = portalClient.eCardEntry(token)
         val fresh = campusClient.exchangeTicket(
             ticket = entry.ticket,
             areaCode = entry.areaCode,

@@ -20,6 +20,14 @@ import javax.crypto.Cipher
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLException
 
+internal fun JSONObject.jsonText(key: String): String =
+    when (val raw = opt(key)) {
+        null, JSONObject.NULL -> ""
+        is String -> raw
+        is Number -> raw.toString()
+        else -> ""
+    }
+
 object SchoolEndpoints {
     const val CAS_HOST = "cas.gdbtu.edu.cn"
     const val PORTAL_HOST = "portal.gdbtu.edu.cn"
@@ -90,7 +98,7 @@ data class PortalToken(
 
     companion object {
         fun read(j: JSONObject): PortalToken? {
-            val value = j.optString("value").trim()
+            val value = j.jsonText("value").trim()
             if (value.isEmpty()) return null
             val exp = if (j.has("expiresAtMs") && !j.isNull("expiresAtMs")) j.optLong("expiresAtMs") else null
             val got = if (j.has("obtainedAtMs") && !j.isNull("obtainedAtMs")) j.optLong("obtainedAtMs") else null
@@ -185,9 +193,9 @@ data class SchoolAccount(
         }
 
         fun read(j: JSONObject): SchoolAccount? {
-            val account = j.optString("account").trim()
+            val account = j.jsonText("account").trim()
             if (account.isEmpty()) return null
-            val password = if (j.has("password") && !j.isNull("password")) j.optString("password").takeIf { it.isNotEmpty() } else null
+            val password = j.jsonText("password").takeIf { it.isNotEmpty() }
             val paused = j.optBoolean("paused", false)
             val unanswered = if (j.has("unansweredAtMs") && !j.isNull("unansweredAtMs")) j.optLong("unansweredAtMs") else null
             return SchoolAccount(account, password, paused, unanswered)
@@ -232,7 +240,7 @@ object DefaultRawHttpTransport : RawHttpTransport {
         try {
             request.body?.let { payload -> conn.outputStream.use { it.write(payload) } }
             val code = conn.responseCode
-            val stream = if (code in 200..399) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+            val stream = if (code in 200..399) conn.inputStream else conn.errorStream
             val bytes = stream?.use { readLimited(it, request.bodyLimit) } ?: ByteArray(0)
             val hdrs = linkedMapOf<String, List<String>>()
             conn.headerFields.forEach { (k, v) -> if (k != null && v != null) hdrs[k] = v }
@@ -665,7 +673,7 @@ internal object CasTicket {
 internal object CasTicketClaims {
     fun portalToken(ticket: String, obtainedAtMs: Long? = null): PortalToken? {
         val claims = payload(ticket) ?: return null
-        val idToken = claims.optString("idToken").takeIf { it.isNotEmpty() } ?: return null
+        val idToken = claims.jsonText("idToken").takeIf { it.isNotEmpty() } ?: return null
         val expSec = readExpSeconds(payload(idToken)) ?: readExpSeconds(claims)
         return PortalToken(
             value = idToken,

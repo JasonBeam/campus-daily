@@ -5,6 +5,7 @@ import com.beamjason.xiaorichang.data.RenewOutcome
 import com.beamjason.xiaorichang.data.SchoolSessionRenewer
 import com.beamjason.xiaorichang.net.CampusClient
 import com.beamjason.xiaorichang.net.CampusConfig
+import com.beamjason.xiaorichang.net.CampusServiceRejectedException
 import com.beamjason.xiaorichang.net.CasLoginClient
 import com.beamjason.xiaorichang.net.CasPage
 import com.beamjason.xiaorichang.net.CasPassword
@@ -257,5 +258,162 @@ class CasLoginAndRenewalTest {
         val r3 = renewer.renewSession(current, { current }) { current = it }
         assertEquals(RenewOutcome.NeedsLogin, r3)
         assertEquals(2, casCalls)
+    }
+
+    @Test
+    fun exchangeTicketDoesNotLeakPreviousUnionOrDormAndValidatesAreaAndOwner() = runTest {
+        val prev = CampusConfig(
+            syscustid = "sys_old",
+            token = "tok_old",
+            areaCode = "450010",
+            custid = "cust_old",
+            cardUnionId = "union_old",
+            dorm = "17栋928",
+            buildingId = "b1",
+            meterId = "m1",
+            portalDormAddress = "星湖校区-明湖公寓-17栋-928"
+        )
+        val nullUnionClient = CampusClient { path, _ ->
+            when {
+                path.startsWith("/ykt-mini/verify/csalogintoken/") -> JSONObject()
+                    .put("isbind", 1)
+                    .put("syscustid", "sys_new")
+                    .put("token", "tok_new")
+                path == "/ykt-mini/api/customer/getSysBindCustInfo" -> JSONArray().put(
+                    JSONObject()
+                        .put("custid", "cust_new")
+                        .put("custunionid", JSONObject.NULL)
+                        .put("syscustid", "sys_new")
+                )
+                else -> error("unexpected $path")
+            }
+        }
+        val exchanged = nullUnionClient.exchangeTicket("ST-1", "450010", previous = prev)
+        assertEquals("", exchanged.cardUnionId)
+        assertEquals("", exchanged.dorm)
+        assertEquals("", exchanged.buildingId)
+        assertEquals("", exchanged.meterId)
+        assertEquals("", exchanged.portalDormAddress)
+
+        // Path traversal areaCode must be rejected
+        assertTrue(runCatching { nullUnionClient.exchangeTicket("ST-1", "../bad") }.isFailure)
+
+        // Mismatched card syscustid must be rejected
+        val mismatchClient = CampusClient { path, _ ->
+            when {
+                path.startsWith("/ykt-mini/verify/csalogintoken/") -> JSONObject()
+                    .put("isbind", 1).put("syscustid", "sys_a").put("token", "tok_a")
+                path == "/ykt-mini/api/customer/getSysBindCustInfo" -> JSONArray().put(
+                    JSONObject().put("custid", "cust_b").put("syscustid", "sys_b")
+                )
+                else -> error("unexpected $path")
+            }
+        }
+        assertTrue(runCatching { mismatchClient.exchangeTicket("ST-1", "450010") }.isFailure)
+    }
+
+    @Test
+    fun portalJsonNullsAndWebLoginCleanupAndPrePersistAbort() = runTest {
+        val nullPortal = PortalClient(RawHttpTransport {
+            RawHttpResponse(200, emptyMap(), """{"code":0,"data":{"gydz":null}}""".toByteArray())
+        })
+        assertNull(nullPortal.dormAddress(com.beamjason.xiaorichang.net.PortalToken("t")))
+        assertNull(SchoolAccount.read(JSONObject().put("account", JSONObject.NULL)))
+
+        val (_, pem) = generateRsaPem()
+        var now = 1_700_000_000_000L
+        val expSec = (now / 1000L) + 3600L
+        val idToken = makeJwt("""{"sub":"20240001","exp":$expSec}""")
+        val ticket = makeJwt("""{"idToken":"$idToken"}""")
+        val casTransport = RawHttpTransport { req ->
+            when {
+                req.method == "GET" && req.url.contains("/cas/login") -> RawHttpResponse(
+                    200, emptyMap(), """<form id="fm1"><input name="execution" value="exec_1" /></form>""".toByteArray()
+                )
+                req.method == "GET" && req.url.contains("/cas/jwt/publicKey") -> RawHttpResponse(200, emptyMap(), pem.toByteArray())
+                else -> RawHttpResponse(302, mapOf("Location" to listOf("https://portal.gdbtu.edu.cn/?ticket=$ticket")), ByteArray(0))
+            }
+        }
+        val portalTransport = RawHttpTransport { req ->
+            if (req.url.contains("getMyECard")) {
+                RawHttpResponse(200, emptyMap(), """{"code":0,"data":{"pcUrl":"https://ecykt.gdbtu.edu.cn/ykt-view/?ticket=ST-1&areacode=450010"}}""".toByteArray())
+            } else {
+                RawHttpResponse(200, emptyMap(), """{"code":0,"data":{"gydz":""}}""".toByteArray())
+            }
+        }
+        val campusClient = CampusClient { path, _ ->
+            if (path.startsWith("/ykt-mini/verify/csalogintoken/")) {
+                JSONObject().put("isbind", 1).put("syscustid", "sys_1").put("token", "tok_1")
+            } else {
+                JSONArray().put(JSONObject().put("custid", "cust_1").put("custunionid", "u1"))
+            }
+        }
+
+        val store = MemoryCredentialStore()
+        val renewer = SchoolSessionRenewer(store, CasLoginClient(casTransport) { now }, PortalClient(portalTransport), campusClient) { now }
+
+        // If beforePersist aborts (e.g., active transaction lock), neither account nor portal token is persisted
+        val aborted = runCatching {
+            renewer.loginWithPassword("20240001", "pw", savePassword = true) {
+                throw IllegalStateException("active order")
+            }
+        }
+        assertTrue(aborted.isFailure)
+        assertNull(renewer.savedAccount())
+        assertNull(renewer.savedPortalToken())
+
+        // Passwordless login followed by WebView login must clear stale SchoolAccount label
+        renewer.loginWithPassword("20240001", "pw", savePassword = false)
+        assertNotNull(renewer.savedAccount())
+        assertNull(renewer.savedAccount()!!.password)
+        renewer.onWebLoginSuccess()
+        assertNull(renewer.savedAccount())
+        assertNull(renewer.savedPortalToken())
+    }
+
+    @Test
+    fun ecyktRejectionDoesNotBurnPasswordAndPrePostCancelLiftsHold() = runTest {
+        var now = 1_700_000_000_000L
+        val expSec = (now / 1000L) + 3600L
+        val idToken = makeJwt("""{"sub":"20240001","exp":$expSec}""")
+        var casCalls = 0
+        val cancelBeforePostCas = CasLoginClient(RawHttpTransport {
+            casCalls++
+            throw kotlinx.coroutines.CancellationException("cancelled before password post")
+        }) { now }
+
+        val portalAlive = PortalClient(RawHttpTransport {
+            RawHttpResponse(200, emptyMap(), """{"code":0,"data":{"pcUrl":"https://ecykt.gdbtu.edu.cn/ykt-view/?ticket=ST-1&areacode=450010"}}""".toByteArray())
+        })
+        val ecyktRejects = CampusClient { _, _ ->
+            throw CampusServiceRejectedException("500", "service rejected")
+        }
+        val store = MemoryCredentialStore()
+        store.put(
+            SchoolSessionRenewer.KEY_ACCOUNT,
+            SchoolAccount("20240001", password = "pw").json().toString().toByteArray()
+        )
+        store.put(
+            SchoolSessionRenewer.KEY_PORTAL_TOKEN,
+            com.beamjason.xiaorichang.net.PortalToken(idToken, expiresAtMs = expSec * 1000L).json().toString().toByteArray()
+        )
+        val cfg = CampusConfig(syscustid = "s1", token = "t1", areaCode = "450010", custid = "c1", cardUnionId = "u1")
+
+        // 1. Portal token is valid, ecykt rejects exchange -> NeedsLogin WITHOUT spending CAS password
+        val renewer1 = SchoolSessionRenewer(store, cancelBeforePostCas, portalAlive, ecyktRejects) { now }
+        assertEquals(RenewOutcome.NeedsLogin, renewer1.renewSession(cfg, { cfg }) {})
+        assertEquals(0, casCalls)
+
+        // 2. Portal token expired -> CAS cancelled before POST -> CancellationException propagated AND 6h hold lifted
+        store.remove(SchoolSessionRenewer.KEY_PORTAL_TOKEN)
+        val cancelled = try {
+            renewer1.renewSession(cfg, { cfg }) {}
+            false
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            true
+        }
+        assertTrue(cancelled)
+        assertEquals(1, casCalls)
+        assertNull(renewer1.savedAccount()!!.unansweredAtMs)
     }
 }

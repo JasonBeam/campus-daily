@@ -293,14 +293,15 @@ fun DevicesScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,
     Page(padding,spacing=0.dp,top=20.dp) {
         FormLabel("账号与设备")
         Surface(shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surface){Column {
-            val autoPaused=s.schoolAccount?.autoLogin(System.currentTimeMillis())?.isPaused==true
+            val autoStatus=s.schoolAccount?.autoLogin(System.currentTimeMillis())
+            val autoRefused=autoStatus==SchoolAccount.AutoLogin.PAUSED_REFUSED
             val campusValue=when {
                 !s.campus.configured -> "去登录"
-                autoPaused -> "需重新登录"
+                autoRefused -> "需重新登录"
                 s.campus.dorm.isNotBlank() -> s.campus.dorm
                 else -> s.schoolAccount?.masked ?: "已登录"
             }
-            FormRow("校园账号与宿舍",campusValue,{navigate(if(s.campus.configured && !autoPaused)"dorm" else "login")})
+            FormRow("校园账号与宿舍",campusValue,{navigate(if(s.campus.configured && !autoRefused)"dorm" else "login")})
             HorizontalDivider(Modifier.padding(horizontal=20.dp));FormRow("常用洗衣机",if(s.account!=null)"${s.washers.size} 台" else "去设置",{navigate(if(s.account==null)"laundryLogin" else "washerSetup")})
             HorizontalDivider(Modifier.padding(horizontal=20.dp));FormRow("设置向导",action={navigate("setup")})
         }}
