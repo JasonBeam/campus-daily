@@ -255,6 +255,7 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
         if(page=="powerSetup" && state.campus.configured)vm.loadPower()
         if(page=="dorm" && state.campus.configured && state.water.hasPlatform && state.dormSetup.levels.isEmpty())vm.loadDorm()
         if(page=="laundry")vm.refreshWasher()
+        if(tab==1 && page.isBlank() && state.campus.configured)vm.loadCardRecords(false)
         while(isActive) {
             delay(30_000)
             if(!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))continue
@@ -298,7 +299,7 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
             "import"->Page(padding){Group {Text("导入一次热水配置",style=MaterialTheme.typography.titleLarge);Hint("选择开发者提供的平台配置，或你本人的 waterconfig 文件。之后通过学校账号选择自己的宿舍。");ActionButton("选择配置文件",onClick=::import)}}
             else->when(tab) {
                 0->HomeScreen(state,padding,::navigate){vm.refresh(true)}
-                1->OrdersScreen(state,padding,::navigate,{vm.refreshOrder()},vm::cancelOrder,::payOrder)
+                1->OrdersScreen(state,padding,::navigate,{vm.refreshOrder()},vm::cancelOrder,::payOrder,{vm.loadCardRecords(true)},vm::loadMoreCardRecords,vm::setSpendSpan,vm::toggleSpendCategory)
                 else->DevicesScreen(state,padding,::navigate,remindersEnabled,updateState.url!=null,vm::unlockDebtShower){vm.setAllowsDebtShower(it)}
             }
         }
