@@ -1,6 +1,9 @@
 package com.beamjason.xiaorichang.net
 
 import com.beamjason.xiaorichang.core.WaterProtocol
+import com.beamjason.xiaorichang.data.CardRecord
+import com.beamjason.xiaorichang.data.CardRecordPage
+import com.beamjason.xiaorichang.data.parseYuanToFen
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URL
@@ -207,6 +210,94 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
         }
     }
 
+    /**
+     * 通过 `getSysBindCustInfo` 验证校园登录会话有效并解析当前有效 custid
+     * （`card/getRecordList` 在会话失效时可能静默返回空）。
+     */
+    suspend fun resolveActiveCardId(c: CampusConfig): String = withContext(Dispatchers.IO) {
+        validate(c)
+        val cards = call(
+            "/ykt-mini/api/customer/getSysBindCustInfo",
+            c,
+            JSONObject().put("areacode", c.areaCode).put("version", c.campusVersion)
+                .put("appid", "wx7077a0b57d156efe")
+        ) as? JSONArray ?: error("校园卡列表格式异常")
+        val list = (0 until cards.length()).map { cards.getJSONObject(it) }
+        val card = (if (c.cardUnionId.isNotBlank()) list.singleOrNull { scalarText(it.opt("custunionid")) == c.cardUnionId } else null)
+            ?: list.singleOrNull { scalarText(it.opt("custid")) == c.custid }
+            ?: list.singleOrNull()
+            ?: error("请在学校页面确认要使用的校园卡")
+        val id = scalarText(card.opt("custid")).orEmpty()
+        val owner = scalarText(card.opt("syscustid"))
+        require(id.isNotBlank() && (owner == null || owner == c.syscustid)) {
+            "校园卡账号不匹配，请重新登录"
+        }
+        id
+    }
+
+    /**
+     * 只读读取校园卡流水一页（`/ykt-mini/card/getRecordList`），日期格式 `yyyyMMdd`。
+     */
+    suspend fun cardRecords(
+        c: CampusConfig,
+        custid: String,
+        begin: String,
+        end: String,
+        page: Int = 1,
+        pageSize: Int = 50
+    ): CardRecordPage = withContext(Dispatchers.IO) {
+        validate(c)
+        require(custid.isNotBlank() && custid.length <= 8192 && custid.none(Char::isISOControl)) { "校园卡标识无效" }
+        require(begin.matches(Regex("[0-9]{8}")) && end.matches(Regex("[0-9]{8}"))) { "查询日期格式无效" }
+        require(page >= 1 && pageSize in 1..100) { "分页参数无效" }
+        val payload = JSONObject()
+            .put("custid", custid)
+            .put("begin", begin)
+            .put("end", end)
+            .put("datetype", 1)
+            .put("pageNum", page)
+            .put("pageSize", pageSize)
+            .put("dcflag", "")
+            .put("address", "")
+        val data = call("/ykt-mini/card/getRecordList", c, payload) as? JSONObject
+            ?: error("消费记录格式异常")
+        val rowsArr = data.optJSONArray("rows") ?: error("消费记录缺少 rows 字段")
+        require(rowsArr.length() <= 500) { "消费记录数量异常" }
+        val rows = (0 until rowsArr.length()).map { i ->
+            val row = rowsArr.getJSONObject(i)
+            val amountRaw = scalarText(row.opt("amount")) ?: error("消费记录金额缺失")
+            val amountFen = parseYuanToFen(amountRaw)
+            val balanceFen = scalarText(row.opt("balance"))?.let { runCatching { parseYuanToFen(it) }.getOrNull() }
+            val date = scalarText(row.opt("transdate")) ?: scalarText(row.opt("accdate")) ?: ""
+            val time = scalarText(row.opt("transtime")) ?: scalarText(row.opt("acctime")) ?: ""
+            val title = scalarText(row.opt("transname")) ?: ""
+            val direction = scalarText(row.opt("dcflag"))
+            val voucher = parseVoucher(row.opt("voucherno"))
+            CardRecord(date, time, title, amountFen, balanceFen, direction, voucher)
+        }
+        val total = when (val t = data.opt("total")) {
+            is Int -> t
+            is Long -> t.toInt()
+            is String -> t.trim().toIntOrNull()
+            else -> null
+        }
+        CardRecordPage(total, rows)
+    }
+
+    private fun scalarText(value: Any?): String? = when (value) {
+        null, JSONObject.NULL -> null
+        is String -> value
+        is Number -> value.toString()
+        else -> null
+    }
+
+    private fun parseVoucher(value: Any?): String? = when (value) {
+        is String -> value.takeIf { it.isNotEmpty() }
+        is Int -> value.toString()
+        is Long -> value.toString()
+        else -> null
+    }
+
     private fun balanceText(data:Any):String {
         val amount=if(data is JSONObject)data.opt("balance") else data
         val text=when(amount) { is Number -> amount.toString(); is String -> amount.trim(); else -> error("校园卡余额格式异常") }
@@ -295,7 +386,8 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
         currentCoroutineContext().ensureActive()
         validate(c)
         val allowed=setOf("/ykt-mini/api/customer/getSignData","/ykt-mini/api/customer/loginBySysId",
-            "/ykt-mini/api/customer/getSysBindCustInfo","/ykt-mini/scanpay/getUserBalance","/ykt-mini/api/electricnew/service")
+            "/ykt-mini/api/customer/getSysBindCustInfo","/ykt-mini/scanpay/getUserBalance",
+            "/ykt-mini/api/electricnew/service","/ykt-mini/card/getRecordList")
         require(path in allowed)
         if(!payload.has("syscustid")) payload.put("syscustid",c.syscustid)
         payload.put("acc_token",c.token)

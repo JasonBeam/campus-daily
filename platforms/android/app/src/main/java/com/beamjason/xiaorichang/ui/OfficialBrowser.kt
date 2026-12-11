@@ -256,6 +256,21 @@ fun OfficialBrowser(session:CampusWebSession?=null,power:Boolean=false,onLogin:(
 }
 
 data class PaymentLaunchResult(val message:String,val noHandler:Boolean=false)
+fun isUjingAppInstalled(context:android.content.Context):Boolean = runCatching {
+    val intent=Intent(Intent.ACTION_VIEW,Uri.parse(UJING_APP_HOME_URI)).setPackage(UJING_APP_PACKAGE)
+    intent.resolveActivity(context.packageManager)!=null
+}.getOrDefault(false)
+fun launchUjingApp(activity:Activity):PaymentLaunchResult {
+    val intent=Intent(Intent.ACTION_VIEW,Uri.parse(UJING_APP_HOME_URI)).setPackage(UJING_APP_PACKAGE)
+    return try {
+        activity.startActivity(intent)
+        PaymentLaunchResult("已打开 U净，请在「订单」中完成付款后返回校日常核对")
+    } catch(_:android.content.ActivityNotFoundException) {
+        PaymentLaunchResult("未检测到官方 U净 App，请使用支付宝付款或先安装 U净",true)
+    } catch(_:SecurityException) {
+        PaymentLaunchResult("系统阻止打开 U净，请手动切换至 U净「订单」付款",true)
+    }
+}
 suspend fun launchPayment(activity:Activity,destination:PaymentDestination,browser:Boolean=false):PaymentLaunchResult = when(destination) {
     PaymentDestination.Query -> PaymentLaunchResult("请刷新订单，以服务器状态为准")
     is PaymentDestination.Checkout -> {
