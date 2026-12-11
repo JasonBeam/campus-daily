@@ -27,6 +27,7 @@ import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -129,6 +130,9 @@ suspend fun scanQrCodesFromImage(context: Context, uri: Uri): WasherPhotoCodes =
         } else {
             InputImage.fromFilePath(appContext, uri)
         }
+    } catch (e: CancellationException) {
+        recycledBitmap?.recycle()
+        throw e
     } catch (e: Exception) {
         recycledBitmap?.recycle()
         throw IllegalStateException("无法读取所选照片，请换一张重试", e)
@@ -137,16 +141,26 @@ suspend fun scanQrCodesFromImage(context: Context, uri: Uri): WasherPhotoCodes =
     val scanner = BarcodeScanning.getClient(
         BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
     )
+    val released = AtomicBoolean(false)
+    fun releaseResources() {
+        if (released.compareAndSet(false, true)) {
+            runCatching { scanner.close() }
+            runCatching { recycledBitmap?.recycle() }
+        }
+    }
+    var handedToTask = false
     try {
         val barcodes = suspendCancellableCoroutine<List<Barcode>> { cont ->
-            scanner.process(image)
-                .addOnSuccessListener { rows -> if (cont.isActive) cont.resume(rows) }
+            val task = scanner.process(image)
+            handedToTask = true
+            task.addOnSuccessListener { rows -> if (cont.isActive) cont.resume(rows) }
                 .addOnFailureListener { err -> if (cont.isActive) cont.resumeWithException(err) }
+                .addOnCanceledListener { if (cont.isActive) cont.cancel() }
+                .addOnCompleteListener { releaseResources() }
         }
         WasherPhotoCodes.fromPayloads(barcodes.map { it.rawValue })
     } finally {
-        scanner.close()
-        recycledBitmap?.recycle()
+        if (!handedToTask) releaseResources()
     }
 }
 
