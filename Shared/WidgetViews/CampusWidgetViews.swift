@@ -79,17 +79,23 @@ struct CampusWidgetModel: Sendable {
     var tap: WidgetTap = .home
     var url: URL { tap.url }
 
-    func accessibilityLabel(medium: Bool) -> String {
-        if placeholder { return "校日常" }
+    func accessibilityLabel(medium: Bool, liquidGlass: Bool = false, firstReadSubtitle: Bool = false) -> String {
+        if placeholder { return liquidGlass ? "校日常，液态玻璃" : "校日常" }
         switch state {
         case .never: return "登录后显示余额和电量，打开 App，登录学校账号"
         case .expired: return "登录过期了，打开 App 重新登录"
         case .fresh, .stale: break
         }
-        guard !waitingForFirstRead else { return "打开 App 更新" }
+        guard !waitingForFirstRead else {
+            return (medium && firstReadSubtitle) ? "还没有读到电量和余额，打开 App 更新" : "打开 App 更新"
+        }
         var parts: [String] = []
-        if let remainingKWh { parts.append("宿舍电量 \(CampusFormat.kwh(remainingKWh)) 度") }
+        if let remainingKWh {
+            let line = "宿舍电量 \(CampusFormat.kwh(remainingKWh)) 度"
+            parts.append(powerLow ? "\(line)，电量偏低" : line)
+        }
         if let balance { parts.append("校园卡余额 \(CampusFormat.plainYuan(balance)) 元") }
+        if medium, let dailyAverageKWh { parts.append("日均 \(CampusFormat.kwh(dailyAverageKWh)) 度") }
         if medium, let powerBalance { parts.append("电费余额 \(CampusFormat.plainYuan(powerBalance)) 元") }
         if let updatedText { parts.append(updatedText) }
         if state == .stale { parts.append("打开 App 更新") }

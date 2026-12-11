@@ -43,7 +43,11 @@ enum AppEnvironment {
     private static let schoolStack = SchoolRefreshStack(store:store, http:schoolHTTP, role:"app",
                                                         leaseWait:SchoolRefreshStack.appLeaseWait, leaseFile:RefreshLease.appFile(),
                                                         didWriteSnapshot:{
-                                                            DispatchQueue.main.async { WidgetCenter.shared.reloadTimelines(ofKind:SharedSnapshotStore.widgetKind) }
+                                                            DispatchQueue.main.async {
+                                                                for kind in SharedWidgetKinds.allBalances {
+                                                                    WidgetCenter.shared.reloadTimelines(ofKind:kind)
+                                                                }
+                                                            }
                                                         },
                                                         debugLog:debugLog)
 

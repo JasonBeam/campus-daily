@@ -86,21 +86,36 @@ struct CampusTimeline: TimelineProvider {
     }
 }
 
+@_silgen_name("XRCGlassWidgetBackgroundHookIsActive")
+private func xrcGlassWidgetBackgroundHookIsActive() -> Int32
+
 @main struct XiaoRiChangWidgetBundle: WidgetBundle {
     var body: some Widget {
+        XiaoRiChangGlassWidget()
         XiaoRiChangWidget()
         ShowerLiveActivity()
         LaundryLiveActivity()
     }
 }
 struct XiaoRiChangWidget: Widget {
-    let kind = SharedSnapshotStore.widgetKind
+    let kind = SharedWidgetKinds.balances
     var body: some WidgetConfiguration {
         StaticConfiguration(kind:kind, provider:CampusTimeline()) { entry in
             CampusWidgetEntryView(entry:entry)
         }
         .configurationDisplayName("校日常")
         .description("宿舍电量和校园卡余额，一眼就看到。")
+        .supportedFamilies([.systemSmall, .systemMedium])
+    }
+}
+struct XiaoRiChangGlassWidget: Widget {
+    let kind = SharedWidgetKinds.glassBalances
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind:kind, provider:CampusTimeline()) { entry in
+            GlassBalanceWidgetEntryView(entry:entry)
+        }
+        .configurationDisplayName("校日常 · 液态玻璃")
+        .description("磨砂质感，透出壁纸看宿舍电量和校园卡余额。")
         .supportedFamilies([.systemSmall, .systemMedium])
     }
 }
@@ -113,6 +128,21 @@ struct CampusWidgetEntryView: View {
             .privacySensitive()
             .containerBackground(ClearScriptsFace.draws(entry.model, medium:family == .systemMedium, theme:entry.theme)
                                  ? ClearScriptsFace.paper : CampusWidgetPalette.of(entry.theme).group, for:.widget)
+            .widgetURL(entry.model.url)
+    }
+}
+struct GlassBalanceWidgetEntryView: View {
+    let entry: CampusEntry
+    @Environment(\.widgetFamily) private var family
+    var body: some View {
+        let surface = CampusBalanceWidgetFace.resolvedSurface(
+            requested:.liquidGlass,
+            hookActive:xrcGlassWidgetBackgroundHookIsActive() != 0
+        )
+        CampusBalanceWidgetFace(model:entry.model, medium:family == .systemMedium, surface:surface)
+            .redacted(reason:entry.model.placeholder ? .placeholder : [])
+            .privacySensitive()
+            .containerBackground(surface == .liquidGlass ? Color.clear : CampusWidgetPalette.warm.group, for:.widget)
             .widgetURL(entry.model.url)
     }
 }

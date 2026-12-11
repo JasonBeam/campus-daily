@@ -13,6 +13,12 @@ TARGETED_DEVICE_FAMILY = 1
 IPHONEOS_DEPLOYMENT_TARGET = 17.0
 
 CODE_SIGN_STYLE = Automatic
+CLANG_ENABLE_OBJC_ARC = YES
+
+// Liquid glass Home Screen widget descriptor hook (Widget target only).
+// Set to 0 to compile out the hook and fall back to the warm solid face.
+ENABLE_GLASS_WIDGET_HOOK = 1
+GCC_PREPROCESSOR_DEFINITIONS = $(inherited) ENABLE_GLASS_WIDGET_HOOK=$(ENABLE_GLASS_WIDGET_HOOK)
 
 // Settings › 反馈问题 and crash reports (AirFeedback). The endpoints and public ingestion key
 // come from `workers app-key` and live in the untracked private/distribution/Feedback.xcconfig,
