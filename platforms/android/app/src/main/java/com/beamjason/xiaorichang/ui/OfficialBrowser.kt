@@ -93,8 +93,10 @@ fun OfficialBrowser(session:CampusWebSession?=null,power:Boolean=false,onLogin:(
             }
             webViewClient=object:WebViewClient() {
                 override fun shouldOverrideUrlLoading(view:WebView,request:WebResourceRequest):Boolean {
-                    if(!request.isForMainFrame) return false
                     val target=request.url
+                    if(!request.isForMainFrame) {
+                        return !(target.toString()=="about:blank" || official(target))
+                    }
                     if(official(target)) {
                         campusPortalDocument(target.toString())?.let { document ->
                             view.loadUrl(document)

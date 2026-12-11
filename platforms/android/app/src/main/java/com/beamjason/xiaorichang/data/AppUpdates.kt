@@ -237,9 +237,19 @@ fun readSelfHostedRelease(root: JSONObject, expectedHost: String? = null): SelfH
     val sha = obj.optString("sha256", "").trim().lowercase().takeIf { it.matches(Regex("[0-9a-f]{64}")) }
         ?: error("自托管清单缺少有效 sha256")
     val size = obj.optLong("size", obj.optLong("bytes", 0)).coerceAtLeast(0)
-    val name = obj.optString("versionName", obj.optString("version_name", "v$code")).ifBlank { "v$code" }
-    val tag = obj.optString("tag_name", obj.optString("tag", "v$name")).ifBlank { "v$name" }
+    fun optLabel(primary: String, secondary: String): String {
+        val raw = obj.opt(primary)?.takeUnless { it == JSONObject.NULL }
+            ?: obj.opt(secondary)?.takeUnless { it == JSONObject.NULL }
+        return (raw as? String) ?: ""
+    }
+    val name = sanitizeManifestLabel(optLabel("versionName", "version_name"), "v$code")
+    val tag = sanitizeManifestLabel(optLabel("tag_name", "tag"), "v$name")
     return SelfHostedRelease(code, name, tag, apk, sha, size, root.toString())
+}
+
+internal fun sanitizeManifestLabel(raw: String, fallback: String): String {
+    val cleaned = raw.filterNot(Char::isISOControl).trim().take(64)
+    return cleaned.ifBlank { fallback }
 }
 
 /**

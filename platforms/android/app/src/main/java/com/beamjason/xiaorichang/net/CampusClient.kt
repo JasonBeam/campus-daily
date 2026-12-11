@@ -1,6 +1,7 @@
 package com.beamjason.xiaorichang.net
 
 import com.beamjason.xiaorichang.core.WaterProtocol
+import com.beamjason.xiaorichang.core.secureRandomWaterSuffix
 import com.beamjason.xiaorichang.data.CardRecord
 import com.beamjason.xiaorichang.data.CardRecordPage
 import com.beamjason.xiaorichang.data.parseYuanToFen
@@ -317,7 +318,7 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
         listOf("vsuppid","appid","userId","deptId","username","phone").forEach { k ->
             val value=own.optString(k); require(value.isNotBlank() && value.length <= 2048); fields[k]=value
         }
-        fields["random"] = (1..6).map { "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".random() }.joinToString("")
+        fields["random"] = secureRandomWaterSuffix()
         val data = signed("/AECC/GDBusinessSchool/getUserMsg",fields,profile,requestType=true).optJSONObject("Data")
             ?: error("热水平台未返回本人信息")
         val student=data.optString("studentid"); val school=data.opt("schoolid")?.toString().orEmpty()
@@ -419,7 +420,7 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
         val allowed=setOf("/AECC/GDBusinessSchool/getUserMsg","/zk_areainfo_api/areaInfo/getAreaInfoForApplests",
             "/zk_areainfo_api/areaInfo/getAreaForRoomApplests","/ZK_BSRS/bathe/getMachineMacAddress")
         require(path in allowed)
-        val wxcode=fields.entries.joinToString("*_") { "${it.key}=${it.value}" }
+        val wxcode=buildSignedWaterCode(fields)
         val q=linkedMapOf("wxcode" to wxcode,"sign" to WaterProtocol.signature(p.secret,wxcode),"sid" to p.sid)
         if(requestType) q["requestType"]="1"
         val encoded=q.entries.joinToString("&"){ "${WaterProtocol.encodeForm(it.key)}=${WaterProtocol.encodeForm(it.value)}" }
@@ -459,6 +460,14 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
             "/ykt-mini/api/customer/getSignData"
         )
     }
+}
+
+internal fun buildSignedWaterCode(fields:Map<String,String>):String {
+    for((k,v) in fields) {
+        require(k.isNotBlank() && !k.contains("*_") && !k.contains('=') && k.none(Char::isISOControl)) { "热水请求参数名无效" }
+        require(!v.contains("*_") && !v.contains('=') && v.none(Char::isISOControl)) { "热水请求参数包含非法字符" }
+    }
+    return fields.entries.joinToString("*_") { "${it.key}=${it.value}" }
 }
 
 fun amount(raw:Any?):String {

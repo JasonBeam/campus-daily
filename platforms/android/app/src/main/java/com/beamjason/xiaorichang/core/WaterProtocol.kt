@@ -82,7 +82,15 @@ class FrameDecoder {
         chunk.forEach(pending::add)
         val result = mutableListOf<ByteArray>()
         while (pending.isNotEmpty()) {
-            val n = when (pending[0].toInt() and 0xff) { 0x55 -> 20; 0xAA -> 9; 0xA5 -> 1; else -> error("unknown frame") }
+            val n = when (pending[0].toInt() and 0xff) {
+                0x55 -> 20
+                0xAA -> 9
+                0xA5 -> 1
+                else -> {
+                    pending.clear()
+                    error("unknown frame")
+                }
+            }
             if (pending.size < n) break
             result += ByteArray(n) { pending.removeAt(0) }
         }

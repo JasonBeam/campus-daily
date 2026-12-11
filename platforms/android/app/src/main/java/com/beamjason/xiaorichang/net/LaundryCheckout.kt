@@ -158,7 +158,12 @@ object PaymentPolicy {
     fun validSigned(value:String,maximum:BigDecimal):Boolean = runCatching {
         require(value.length<=65536); val q=query(URI("https://localhost/?$value"))
         require(q["method"]=="alipay.trade.app.pay" && !q["sign"].isNullOrBlank())
-        val raw=JSONObject(q["biz_content"] ?: error("missing amount")).getString("total_amount")
+        val biz=JSONObject(q["biz_content"] ?: error("missing amount"))
+        if(biz.has("out_trade_no")) {
+            val tradeNo=biz.opt("out_trade_no") as? String ?: error("invalid out_trade_no")
+            require(tradeNo.isNotBlank() && tradeNo.length<=128 && tradeNo.none(Char::isISOControl))
+        }
+        val raw=biz.getString("total_amount")
         require(raw.matches(Regex("[0-9]+(\\.[0-9]{1,2})?")))
         val amount=BigDecimal(raw); amount>BigDecimal.ZERO && amount<=maximum
     }.getOrDefault(false)
