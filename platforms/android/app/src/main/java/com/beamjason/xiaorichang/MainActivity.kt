@@ -12,6 +12,7 @@ import java.io.File
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.*
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.background
@@ -35,6 +36,7 @@ import com.beamjason.xiaorichang.ble.mayResumeBleAction
 import com.beamjason.xiaorichang.ui.*
 import com.beamjason.xiaorichang.net.PaymentDestination
 import com.beamjason.xiaorichang.net.ImmediatePolling
+import com.beamjason.xiaorichang.net.WasherPhotoCodes
 import com.beamjason.xiaorichang.net.mayOpenPendingPayment
 import com.beamjason.xiaorichang.net.mayOpenUjingAppForPayment
 import kotlinx.coroutines.*
@@ -118,10 +120,41 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
             activity.startActivity(Intent.createChooser(send,"导出机身关水原始记录"))
         } catch(_:Exception){vm.notice("原始记录暂未生成，请完成现场操作后再导出")}
     }}
-    val cameraLauncher=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { if(it)page="scanner" else vm.notice("需要相机权限才能扫描机身二维码，也可以粘贴二维码链接") }
+    val cameraLauncher=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { if(it)page="scanner" else vm.notice("需要相机权限才能扫描机身二维码，也可以从相册选图或粘贴二维码链接") }
     fun scan() {
         if(state.account==null) {page="laundryLogin";return}
         if(ContextCompat.checkSelfPermission(activity,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED)page="scanner" else cameraLauncher.launch(Manifest.permission.CAMERA)
+    }
+    var decodingWasherPhoto by remember { mutableStateOf(false) }
+    val washerPhotoPicker=rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if(uri==null || decodingWasherPhoto) return@rememberLauncherForActivityResult
+        decodingWasherPhoto=true
+        scope.launch {
+            try {
+                when(val result=scanQrCodesFromImage(activity,uri)) {
+                    is WasherPhotoCodes.One -> {
+                        if(page=="scanner") page="laundry"
+                        vm.scanWasher(result.qr)
+                    }
+                    else -> vm.notice(result.message)
+                }
+            } catch(e:CancellationException) {
+                throw e
+            } catch(e:Exception) {
+                vm.notice(message(e))
+            } finally {
+                decodingWasherPhoto=false
+            }
+        }
+    }
+    fun pickWasherPhoto() {
+        if(state.account==null) {page="laundryLogin";return}
+        if(decodingWasherPhoto) return
+        runCatching {
+            washerPhotoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }.onFailure {
+            vm.notice("未能打开系统相册，可以尝试扫码或粘贴二维码链接")
+        }
     }
     var platformOnlyImport by rememberSaveable {mutableStateOf(false)}
     val importer=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -265,7 +298,7 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
     }
     LaunchedEffect(state.message) {state.message?.let {snackbar.showSnackbar(it);vm.notice(null)}}
     BackHandler(page.isNotBlank()) {page=if(page=="scanner")"laundry" else if(page in setOf("rechargeCard","rechargePower"))"recharge" else ""}
-    if(page=="scanner") {BarcodeCamera(onFound={page="laundry";vm.scanWasher(it)},onClose={page="laundry"},onError=vm::notice);return}
+    if(page=="scanner") {BarcodeCamera(onFound={page="laundry";vm.scanWasher(it)},onClose={page="laundry"},onError=vm::notice,onPickPhoto=::pickWasherPhoto,notice=state.message,onDismissNotice={vm.notice(null)});return}
     val titles=mapOf("water" to "热水洗澡","laundry" to "洗衣机","setup" to "首次配置","dorm" to "宿舍与水控","powerSetup" to "绑定宿舍电表","login" to "连接校园卡","laundryLogin" to "U净登录","recharge" to "校园充值","rechargeCard" to "校园卡充值","rechargePower" to "宿舍电费充值","import" to "导入热水配置","washerSetup" to "常用洗衣机","reminders" to "洗衣提醒","updates" to "版本与更新","advanced" to "故障排查","usage" to "快捷使用")
     // WebView draws through Android's native view hierarchy. Do not record its
     // content into the Compose glass backdrop; vendor GPU paths can retain a
@@ -292,14 +325,23 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
             "setup"->SetupScreen(state,padding,::navigate)
             "dorm"->DormScreen(state,padding,vm,{withBle("scan")},::importPlatform,::navigate,onSaved={if(page=="dorm"){tab=0;page=""}})
             "powerSetup"->PowerSetupScreen(state,padding,vm,::navigate)
-            "washerSetup"->WasherSetupScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder),::navigate,::scan)
+            "washerSetup"->WasherSetupScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder),::navigate,::scan,::pickWasherPhoto)
             "laundryLogin"->LaundryLoginScreen(state,padding,vm)
-            "laundry"->LaundryScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder,{vm.refreshOrder()},vm::cancelOrder,::payOrder,vm::createImmediateOrder,if(ujingAppInstalled)::openUjingAppForPayment else null),::navigate,::scan)
+            "laundry"->LaundryScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder,{vm.refreshOrder()},vm::cancelOrder,::payOrder,vm::createImmediateOrder,if(ujingAppInstalled)::openUjingAppForPayment else null),::navigate,::scan,::pickWasherPhoto)
             "login"->Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(horizontal=12.dp)) {OfficialBrowser(onLogin={value->vm.acceptLogin(value){page=if(value.portalDormAddress.isNotBlank())"dorm" else "setup"}},onError=vm::notice)}
             "import"->Page(padding){Group {Text("导入一次热水配置",style=MaterialTheme.typography.titleLarge);Hint("选择开发者提供的平台配置，或你本人的 waterconfig 文件。之后通过学校账号选择自己的宿舍。");ActionButton("选择配置文件",onClick=::import)}}
             else->when(tab) {
-                0->HomeScreen(state,padding,::navigate){vm.refresh(true)}
-                1->OrdersScreen(state,padding,::navigate,{vm.refreshOrder()},vm::cancelOrder,::payOrder,{vm.loadCardRecords(true)},vm::loadMoreCardRecords,vm::setSpendSpan,vm::toggleSpendCategory)
+                0->HomeScreen(state,padding,::navigate){
+                    if(!state.campus.configured && state.checkout?.orderId==null) vm.notice("请先登录学校账号")
+                    else {
+                        vm.refresh(true)
+                        if(state.checkout?.orderId!=null) vm.refreshOrder(true)
+                    }
+                }
+                1->OrdersScreen(state,padding,::navigate,{
+                    if(state.checkout?.orderId!=null) vm.refreshOrder(true)
+                    if(state.campus.configured) vm.loadCardRecords(true)
+                },vm::cancelOrder,::payOrder,{vm.loadCardRecords(true)},vm::loadMoreCardRecords,vm::setSpendSpan,vm::toggleSpendCategory)
                 else->DevicesScreen(state,padding,::navigate,remindersEnabled,updateState.url!=null,vm::unlockDebtShower){vm.setAllowsDebtShower(it)}
             }
         }
