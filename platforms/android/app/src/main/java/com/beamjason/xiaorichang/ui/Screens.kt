@@ -659,7 +659,7 @@ fun LaundryScreen(s:CampusUiState,padding:PaddingValues,actions:LaundryActions,n
                     OutlinedButton(onClick=pickPhoto,enabled=!busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { NativeText("从相册选二维码照片") }
                 }
                 if(s.checkout!=null && !s.unresolvedLaundry)Group(padding=PaddingValues(16.dp)){Row {NativeText(s.checkout.order?.label ?: "上次订单已结束",Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium);Hint(if(s.checkout.order?.unpaid==true)"未支付" else "已付款")}}
-                if(s.checkout!=null && s.unresolvedLaundry)LaundryOrderCard(s,actions.refreshOrder,actions.cancel,actions.pay)
+                if(s.checkout!=null && s.unresolvedLaundry)LaundryOrderCard(s,actions.refreshOrder,actions.cancel,actions.pay,actions.openUjingApp)
                 if(w!=null && !s.unresolvedLaundry) {
                     Row(verticalAlignment=Alignment.CenterVertically) {NativeText("选择程序",Modifier.weight(1f),style=MaterialTheme.typography.titleLarge);Hint("按当前价格")}
                     Column(verticalArrangement=Arrangement.spacedBy(10.dp)) {
@@ -696,18 +696,29 @@ fun LaundryScreen(s:CampusUiState,padding:PaddingValues,actions:LaundryActions,n
     }},confirmButton={TextButton({confirm=null;if(immediate)actions.createImmediate(p)else actions.create(p);navigate("laundry")}){NativeText("确认预约")}},dismissButton={TextButton({confirm=null}){NativeText("再看看")}})}
 }
 
-data class LaundryActions(val select:(SavedWasher)->Unit={},val read:(String)->Unit={},val refresh:()->Unit={},val create:(WasherProgram)->Unit={},val refreshOrder:()->Unit={},val cancel:()->Unit={},val pay:()->Unit={},val createImmediate:(WasherProgram)->Unit={})
+data class LaundryActions(val select:(SavedWasher)->Unit={},val read:(String)->Unit={},val refresh:()->Unit={},val create:(WasherProgram)->Unit={},val refreshOrder:()->Unit={},val cancel:()->Unit={},val pay:()->Unit={},val createImmediate:(WasherProgram)->Unit={},val openUjingApp:(()->Unit)?=null)
 
 @Composable
-fun OrdersScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,refresh:()->Unit,cancel:()->Unit,pay:()->Unit) = RefreshablePage(
-    isRefreshing="orderRefresh" in s.busy,
+fun OrdersScreen(
+    s:CampusUiState,
+    padding:PaddingValues,
+    navigate:(String)->Unit,
+    refresh:()->Unit,
+    cancel:()->Unit,
+    pay:()->Unit,
+    onRefreshRecords:()->Unit={},
+    onLoadMoreRecords:()->Unit={},
+    onSelectSpan:(SpendSpan)->Unit={},
+    onToggleCategory:(CardRecordKind)->Unit={}
+) = RefreshablePage(
+    isRefreshing="orderRefresh" in s.busy || s.cardRecords.loading,
     onRefresh=refresh,
     padding=padding,
     spacing=0.dp,
     top=0.dp
 ) {
     val r=s.checkout
-    if(r==null && s.waterSession==null)Group {Icon(Icons.Default.History,null,tint=MaterialTheme.colorScheme.onSurfaceVariant);NativeText("还没有使用记录",style=MaterialTheme.typography.titleLarge);Hint("在本 App 使用热水或洗衣后，最近记录会显示在这里。")}
+    if(!s.campus.configured && r==null && s.waterSession==null)Group {Icon(Icons.Default.History,null,tint=MaterialTheme.colorScheme.onSurfaceVariant);NativeText("还没有使用记录",style=MaterialTheme.typography.titleLarge);Hint("在本 App 使用热水或洗衣后，最近记录会显示在这里。")}
     if(r!=null){
         FormLabel("最近洗衣订单")
         Surface(onClick={navigate("laundry")},shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surface){
@@ -728,6 +739,16 @@ fun OrdersScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,r
             }
         }
     }
+    if(r!=null || s.waterSession!=null) Spacer(Modifier.height(17.dp))
+    CardRecordsSection(
+        configured=s.campus.configured,
+        state=s.cardRecords,
+        onLogin={navigate("login")},
+        onRefresh=onRefreshRecords,
+        onLoadMore=onLoadMoreRecords,
+        onSelectSpan=onSelectSpan,
+        onToggleCategory=onToggleCategory
+    )
 }
 
 @Composable
@@ -751,7 +772,7 @@ fun moneyFen(fen:Long):String = java.math.BigDecimal(fen).movePointLeft(2).setSc
 fun clock(at:Long):String = SimpleDateFormat("HH:mm",Locale.CHINA).format(Date(at))
 
 @Composable
-private fun LaundryOrderCard(s:CampusUiState,refresh:()->Unit,cancel:()->Unit,pay:()->Unit) {
+private fun LaundryOrderCard(s:CampusUiState,refresh:()->Unit,cancel:()->Unit,pay:()->Unit,openUjingApp:(()->Unit)?=null) {
     val r=s.checkout ?: return
     var confirm by rememberSaveable {mutableStateOf("")}
     Group {
@@ -772,12 +793,19 @@ private fun LaundryOrderCard(s:CampusUiState,refresh:()->Unit,cancel:()->Unit,pa
             Hint("付款可能启动洗衣机，请先放好衣物并核对金额。")
             ActionButton("前往支付宝",enabled=!s.transactionBusy && !s.storageIssue) { confirm="pay" }
         }
+        if(openUjingApp!=null && mayOpenUjingAppForPayment(r,s.account)) {
+            OutlinedButton({confirm="ujing"},enabled=!s.transactionBusy && !s.storageIssue,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { NativeText("打开 U净 付款（支持微信）") }
+        }
         OutlinedButton(refresh,enabled=!s.transactionBusy && r.orderId!=null,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { NativeText(if("orderRefresh" in s.busy) "正在核对…" else "刷新订单状态") }
         if(r.order?.unpaid==true && r.stage in setOf(CheckoutStage.CREATED,CheckoutStage.PAYMENT_REQUESTED)) TextButton({confirm="cancel"},enabled=!s.transactionBusy && !s.storageIssue) { NativeText("取消未支付订单",color=MaterialTheme.colorScheme.error) }
     }
-    if(confirm.isNotEmpty()) AlertDialog(onDismissRequest={confirm=""},title={NativeText(if(confirm=="pay") "前往支付宝付款？" else "取消这笔未支付订单？")},
-        text={NativeText(if(confirm=="pay") "${r?.programName} · ¥${r?.priceFen?.toLong()?.let(::moneyFen)}\n付款可能启动洗衣机，请确认衣物已放好。" else "将先核对订单仍未付款，再申请取消。")},
-        confirmButton={TextButton({val action=confirm;confirm="";if(action=="pay") pay() else cancel()}) { NativeText("确认") }},dismissButton={TextButton({confirm=""}){NativeText("返回")}})
+    if(confirm.isNotEmpty()) AlertDialog(onDismissRequest={confirm=""},title={NativeText(when(confirm) {"pay"->"前往支付宝付款？";"ujing"->"打开 U净 App 付款？";else->"取消这笔未支付订单？"})},
+        text={NativeText(when(confirm) {
+            "pay"->"${r?.programName} · ¥${r?.priceFen?.toLong()?.let(::moneyFen)}\n付款可能启动洗衣机，请确认衣物已放好。"
+            "ujing"->"${r?.programName} · ¥${r?.priceFen?.toLong()?.let(::moneyFen)}\n将打开官方 U净 App，在「订单」中找到本单即可使用微信付款；付款可能启动洗衣机，请确认衣物已放好，付完返回校日常核对。"
+            else->"将先核对订单仍未付款，再申请取消。"
+        })},
+        confirmButton={TextButton({val action=confirm;confirm="";when(action) {"pay"->pay();"ujing"->openUjingApp?.invoke();else->cancel()}}) { NativeText("确认") }},dismissButton={TextButton({confirm=""}){NativeText("返回")}})
 }
 
 fun clockSeconds(at:Long):String=SimpleDateFormat("HH:mm:ss",Locale.CHINA).format(Date(at))

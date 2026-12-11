@@ -38,6 +38,7 @@ import com.beamjason.xiaorichang.net.PaymentDestination
 import com.beamjason.xiaorichang.net.ImmediatePolling
 import com.beamjason.xiaorichang.net.WasherPhotoCodes
 import com.beamjason.xiaorichang.net.mayOpenPendingPayment
+import com.beamjason.xiaorichang.net.mayOpenUjingAppForPayment
 import kotlinx.coroutines.*
 
 class MainActivity:ComponentActivity() {
@@ -186,6 +187,19 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
             vm.refreshOrder()
         } catch(e:Exception){vm.notice(message(e))}
     }}
+    var ujingAppInstalled by remember { mutableStateOf(isUjingAppInstalled(activity)) }
+    fun openUjingAppForPayment() {
+        val current=vm.state.value
+        if(current.storageIssue || current.transactionBusy) {
+            vm.notice("当前正在处理订单或加密记录未核对，请稍后再试");return
+        }
+        if(!mayOpenUjingAppForPayment(current.checkout,current.account)) {
+            vm.notice("订单状态已变化，请刷新核对后再付款");return
+        }
+        val result=launchUjingApp(activity)
+        vm.notice(result.message)
+        if(!result.noHandler) vm.refreshOrder()
+    }
     fun payOrder() {vm.payOrder {destination->
         if(destination is PaymentDestination.Checkout){
             val record=vm.state.value.checkout
@@ -269,11 +283,12 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
         }
     }
     LaunchedEffect(Unit) {vm.resume()}
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {scope.launch{updates.check()};vm.resume();laundryReminders.restore();mode=glassMode(activity,glassEnabled)}
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {scope.launch{updates.check()};vm.resume();laundryReminders.restore();mode=glassMode(activity,glassEnabled);ujingAppInstalled=isUjingAppInstalled(activity)}
     LaunchedEffect(page,tab,state.campus.owner,state.water.hasPlatform) {
         if(page=="powerSetup" && state.campus.configured)vm.loadPower()
         if(page=="dorm" && state.campus.configured && state.water.hasPlatform && state.dormSetup.levels.isEmpty())vm.loadDorm()
         if(page=="laundry")vm.refreshWasher()
+        if(tab==1 && page.isBlank() && state.campus.configured)vm.loadCardRecords(false)
         while(isActive) {
             delay(30_000)
             if(!activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))continue
@@ -312,7 +327,7 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
             "powerSetup"->PowerSetupScreen(state,padding,vm,::navigate)
             "washerSetup"->WasherSetupScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder),::navigate,::scan,::pickWasherPhoto)
             "laundryLogin"->LaundryLoginScreen(state,padding,vm)
-            "laundry"->LaundryScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder,{vm.refreshOrder()},vm::cancelOrder,::payOrder,vm::createImmediateOrder),::navigate,::scan,::pickWasherPhoto)
+            "laundry"->LaundryScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder,{vm.refreshOrder()},vm::cancelOrder,::payOrder,vm::createImmediateOrder,if(ujingAppInstalled)::openUjingAppForPayment else null),::navigate,::scan,::pickWasherPhoto)
             "login"->Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(horizontal=12.dp)) {OfficialBrowser(onLogin={value->vm.acceptLogin(value){page=if(value.portalDormAddress.isNotBlank())"dorm" else "setup"}},onError=vm::notice)}
             "import"->Page(padding){Group {Text("导入一次热水配置",style=MaterialTheme.typography.titleLarge);Hint("选择开发者提供的平台配置，或你本人的 waterconfig 文件。之后通过学校账号选择自己的宿舍。");ActionButton("选择配置文件",onClick=::import)}}
             else->when(tab) {
@@ -323,7 +338,10 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
                         if(state.checkout?.orderId!=null) vm.refreshOrder(true)
                     }
                 }
-                1->OrdersScreen(state,padding,::navigate,{vm.refreshOrder()},vm::cancelOrder,::payOrder)
+                1->OrdersScreen(state,padding,::navigate,{
+                    if(state.checkout?.orderId!=null) vm.refreshOrder(true)
+                    if(state.campus.configured) vm.loadCardRecords(true)
+                },vm::cancelOrder,::payOrder,{vm.loadCardRecords(true)},vm::loadMoreCardRecords,vm::setSpendSpan,vm::toggleSpendCategory)
                 else->DevicesScreen(state,padding,::navigate,remindersEnabled,updateState.url!=null,vm::unlockDebtShower){vm.setAllowsDebtShower(it)}
             }
         }
