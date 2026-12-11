@@ -35,6 +35,7 @@ import com.beamjason.xiaorichang.ble.mayResumeBleAction
 import com.beamjason.xiaorichang.ui.*
 import com.beamjason.xiaorichang.net.PaymentDestination
 import com.beamjason.xiaorichang.net.ImmediatePolling
+import com.beamjason.xiaorichang.net.SchoolEndpoints
 import com.beamjason.xiaorichang.net.mayOpenPendingPayment
 import kotlinx.coroutines.*
 
@@ -249,15 +250,15 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
         }
     }
     LaunchedEffect(state.message) {state.message?.let {snackbar.showSnackbar(it);vm.notice(null)}}
-    BackHandler(page.isNotBlank()) {page=if(page=="scanner")"laundry" else if(page in setOf("rechargeCard","rechargePower"))"recharge" else ""}
+    BackHandler(page.isNotBlank()) {page=if(page=="scanner")"laundry" else if(page=="webLogin")"login" else if(page in setOf("rechargeCard","rechargePower"))"recharge" else ""}
     if(page=="scanner") {BarcodeCamera(onFound={page="laundry";vm.scanWasher(it)},onClose={page="laundry"},onError=vm::notice);return}
-    val titles=mapOf("water" to "热水洗澡","laundry" to "洗衣机","setup" to "首次配置","dorm" to "宿舍与水控","powerSetup" to "绑定宿舍电表","login" to "连接校园卡","laundryLogin" to "U净登录","recharge" to "校园充值","rechargeCard" to "校园卡充值","rechargePower" to "宿舍电费充值","import" to "导入热水配置","washerSetup" to "常用洗衣机","reminders" to "洗衣提醒","updates" to "版本与更新","advanced" to "故障排查","usage" to "快捷使用")
+    val titles=mapOf("water" to "热水洗澡","laundry" to "洗衣机","setup" to "首次配置","dorm" to "宿舍与水控","powerSetup" to "绑定宿舍电表","login" to "连接校园卡","webLogin" to "学校网页登录","laundryLogin" to "U净登录","recharge" to "校园充值","rechargeCard" to "校园卡充值","rechargePower" to "宿舍电费充值","import" to "导入热水配置","washerSetup" to "常用洗衣机","reminders" to "洗衣提醒","updates" to "版本与更新","advanced" to "故障排查","usage" to "快捷使用")
     // WebView draws through Android's native view hierarchy. Do not record its
     // content into the Compose glass backdrop; vendor GPU paths can retain a
     // blank frame while the DOM continues loading normally.
-    val nativeBrowserPage=page in setOf("login","rechargeCard","rechargePower")
+    val nativeBrowserPage=page in setOf("webLogin","rechargeCard","rechargePower")
     Scaffold(containerColor=MaterialTheme.colorScheme.background,contentWindowInsets=WindowInsets.safeDrawing,
-        topBar={CampusHeader(titles[page] ?: listOf("校园生活","最近订单","设备与设置")[tab],large=page.isBlank() && tab!=2,back=if(page.isNotBlank())({page=if(page in setOf("rechargeCard","rechargePower"))"recharge" else ""})else null,settings=if(page.isEmpty() && tab==0)({tab=2})else null,refresh=if(page=="laundry")({vm.refreshWasher()})else null)},
+        topBar={CampusHeader(titles[page] ?: listOf("校园生活","最近订单","设备与设置")[tab],large=page.isBlank() && tab!=2,back=if(page.isNotBlank())({page=if(page=="webLogin")"login" else if(page in setOf("rechargeCard","rechargePower"))"recharge" else ""})else null,settings=if(page.isEmpty() && tab==0)({tab=2})else null,refresh=if(page=="laundry")({vm.refreshWasher()})else null)},
         bottomBar={RefinedTabBar(tab,{tab=it;page=""},backdrop,if(nativeBrowserPage)GlassMode.SOLID else mode)},
         snackbarHost={SnackbarHost(snackbar)}) {padding ->
         val contentModifier=Modifier.fillMaxSize().then(if(nativeBrowserPage)Modifier else Modifier.layerBackdrop(backdrop))
@@ -280,7 +281,23 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
             "washerSetup"->WasherSetupScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder),::navigate,::scan)
             "laundryLogin"->LaundryLoginScreen(state,padding,vm)
             "laundry"->LaundryScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder,{vm.refreshOrder()},vm::cancelOrder,::payOrder,vm::createImmediateOrder),::navigate,::scan)
-            "login"->Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(horizontal=12.dp)) {OfficialBrowser(onLogin={value->vm.acceptLogin(value){page=if(value.portalDormAddress.isNotBlank())"dorm" else "setup"}},onError=vm::notice)}
+            "login"->SchoolLoginScreen(
+                s=state,
+                padding=padding,
+                onLogin={account,password,savePassword->
+                    vm.loginWithPassword(account,password,savePassword) { saved ->
+                        page=if(state.water.configured) "" else if(saved.portalDormAddress.isNotBlank()) "dorm" else "setup"
+                    }
+                },
+                onClearSavedPassword=vm::clearSavedPassword,
+                onOpenSchoolSite={
+                    runCatching { activity.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(SchoolEndpoints.CAS_SITE_URL))) }
+                        .onFailure { vm.notice("无法打开浏览器，请手动访问学校官网登录") }
+                },
+                onUseWebLogin={ vm.clearLoginError(); page="webLogin" },
+                onDismissError=vm::clearLoginError
+            )
+            "webLogin"->Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(horizontal=12.dp)) {OfficialBrowser(onLogin={value->vm.acceptLogin(value){page=if(state.water.configured)"" else if(value.portalDormAddress.isNotBlank())"dorm" else "setup"}},onError=vm::notice)}
             "import"->Page(padding){Group {Text("导入一次热水配置",style=MaterialTheme.typography.titleLarge);Hint("选择开发者提供的平台配置，或你本人的 waterconfig 文件。之后通过学校账号选择自己的宿舍。");ActionButton("选择配置文件",onClick=::import)}}
             else->when(tab) {
                 0->HomeScreen(state,padding,::navigate){vm.refresh(true)}

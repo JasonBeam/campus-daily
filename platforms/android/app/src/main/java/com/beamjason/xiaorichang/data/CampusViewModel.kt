@@ -24,7 +24,8 @@ data class CampusUiState(val campus:CampusConfig=CampusConfig(),val water:WaterS
     val checkout:CheckoutRecord?=null,val busy:Set<String> = emptySet(),val message:String?=null,val storageIssue:Boolean=false,
     val dormSetup:DormSetup=DormSetup(),val powerSetup:PowerSetup=PowerSetup(),val webSession:CampusWebSession?=null,
     val matchingPower:Boolean=false,val powerChoices:List<CampusPowerCandidate> = emptyList(),val powerMatchIssue:String?=null,
-    val waterInspection:String?=null,val pendingWaterHistory:Int=0,val allowsDebtShower:Boolean=false,val debtShowerTurnOffUnstored:Boolean=false) {
+    val waterInspection:String?=null,val pendingWaterHistory:Int=0,val allowsDebtShower:Boolean=false,val debtShowerTurnOffUnstored:Boolean=false,
+    val schoolAccount:SchoolAccount?=null,val loginError:String?=null,val loginBlock:SchoolLoginBlock?=null,val loginClearPasswordTick:Int=0) {
     val setupCount get() = (if(campus.configured) 1 else 0)+(if(water.configured) 1 else 0)
     val unresolvedWater get() = waterSession!=null && waterSession.stage!=ShowerStage.SETTLED
     val unresolvedLaundry get() = checkout!=null && checkout.stage!=CheckoutStage.COMPLETED
@@ -44,6 +45,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
     private val transport=suppliedWaterTransport ?: BleWaterTransport(application)
     private val waterController=WaterController(application,transport)
     private val debtOverride=ShowerStartOverrideController(SecureShowerOverrideStore(secure))
+    private val sessionRenewer=SchoolSessionRenewer(SecureCredentialStore(secure), campusClient = campusApi)
     private var startupError=false
     private fun read(key:String):JSONObject? = try { secure.get(key)?.let { JSONObject(it.toString(Charsets.UTF_8)) } }
         catch(_:Exception) { startupError=true; null }
@@ -110,6 +112,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         return CampusUiState(campus,water,account,washers,read("ujing.selection")?.text("id") ?: washers.firstOrNull()?.id,
             cache=cache,waterSession=waterController.session,checkout=checkoutController?.record,pendingWaterHistory=waterController.archivedSessions.size,
             allowsDebtShower=debtOverride.isOn,debtShowerTurnOffUnstored=debtOverride.turnOffUnstored,
+            schoolAccount=sessionRenewer.savedAccount(),
             storageIssue=startupError || waterController.blocked,
             message=if(startupError || waterController.blocked) "本机加密记录读取失败，请保留 App 数据并联系开发者核对，暂不可进行交易" else null)
     }
@@ -127,46 +130,121 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
     }
     fun notice(value:String?) { _state.update { it.copy(message=value) } }
     fun resume() { provisionBundledPlatform();provisionDevelopmentPlatform(); refresh(); matchPowerAutomatically(); if(_state.value.checkout?.orderId!=null) refreshOrder(false); selectedWasher()?.let { refreshWasher(it,false) } }
+    private fun applyRenewedCampus(fresh:CampusConfig) {
+        val current=_state.value
+        if(current.storageIssue) return
+        val merged=fresh.copy(
+            dorm=fresh.dorm.ifBlank { current.campus.dorm },
+            buildingId=fresh.buildingId.ifBlank { current.campus.buildingId },
+            meterId=fresh.meterId.ifBlank { current.campus.meterId },
+            portalDormAddress=fresh.portalDormAddress.ifBlank { current.campus.portalDormAddress }
+        )
+        val cache=current.cache.copy(owner=merged.owner,cardOwner=merged.cardOwner)
+        saveSettings(merged,current.water)
+        write("campus.balance-cache",cache.json())
+        _state.update { it.copy(campus=merged,cache=cache,schoolAccount=sessionRenewer.savedAccount()) }
+    }
+
+    private suspend fun <T> withAutoRenew(started:CampusConfig, block:suspend (CampusConfig)->T):Pair<CampusConfig,T> {
+        return try {
+            started to block(started)
+        } catch(e:CampusSessionExpiredException) {
+            when(val outcome=sessionRenewer.renewSession(started, { _state.value.campus }, ::applyRenewedCampus)) {
+                is RenewOutcome.Renewed -> outcome.campus to block(outcome.campus)
+                is RenewOutcome.Failed -> {
+                    _state.update { it.copy(schoolAccount=sessionRenewer.savedAccount()) }
+                    throw outcome.error
+                }
+                RenewOutcome.NeedsLogin -> {
+                    _state.update { it.copy(schoolAccount=sessionRenewer.savedAccount()) }
+                    throw e
+                }
+            }
+        }
+    }
+
     fun refresh(force:Boolean=false) {
         val c=_state.value.campus; if(!c.configured) return
         val cardKey="card:${c.cardOwner}"
         val powerKey="power:${c.owner}:${c.buildingId}:${c.meterId}"
         if(balanceRefresh.due(cardKey,force)) action("card") {
             try {
-                val value=campusApi.balance(c); if(!_state.value.campus.sameCardSession(c)) return@action
-                val next=_state.value.cache.copy(card=value,cardAt=System.currentTimeMillis(),cardOwner=c.cardOwner); write("campus.balance-cache",next.json())
-                _state.update { it.copy(cache=next,cardError=null) }
-                balanceRefresh.succeeded(cardKey)
-            } catch(e:Exception) { if(e is CancellationException) throw e; if(_state.value.campus==c) _state.update { it.copy(cardError=message(e)) } }
+                val (used,value)=withAutoRenew(c) { campusApi.balance(it) }
+                if(!_state.value.campus.sameCardSession(used)) return@action
+                val next=_state.value.cache.copy(owner=used.owner,card=value,cardAt=System.currentTimeMillis(),cardOwner=used.cardOwner); write("campus.balance-cache",next.json())
+                _state.update { it.copy(cache=next,cardError=null,schoolAccount=sessionRenewer.savedAccount()) }
+                balanceRefresh.succeeded("card:${used.cardOwner}")
+            } catch(e:Exception) { if(e is CancellationException) throw e; if(_state.value.campus.sameCardSession(c) || _state.value.campus.cardUnionId==c.cardUnionId) _state.update { it.copy(cardError=message(e),schoolAccount=sessionRenewer.savedAccount()) } }
         }
         if(c.buildingId.isNotBlank() && balanceRefresh.due(powerKey,force)) action("power") {
             try {
-                val value=campusApi.electricity(c); if(_state.value.campus!=c) return@action
-                val next=_state.value.cache.copy(power=value,powerAt=System.currentTimeMillis()); write("campus.balance-cache",next.json())
-                _state.update { it.copy(cache=next,powerError=null) }
-                balanceRefresh.succeeded(powerKey)
-            } catch(e:Exception) { if(e is CancellationException) throw e; if(_state.value.campus==c) _state.update { it.copy(powerError=message(e)) } }
+                val (used,value)=withAutoRenew(c) { campusApi.electricity(it) }
+                if(_state.value.campus!=used) return@action
+                val next=_state.value.cache.copy(owner=used.owner,power=value,powerAt=System.currentTimeMillis()); write("campus.balance-cache",next.json())
+                _state.update { it.copy(cache=next,powerError=null,schoolAccount=sessionRenewer.savedAccount()) }
+                balanceRefresh.succeeded("power:${used.owner}:${used.buildingId}:${used.meterId}")
+            } catch(e:Exception) { if(e is CancellationException) throw e; if(_state.value.campus==c || _state.value.campus.cardUnionId==c.cardUnionId) _state.update { it.copy(powerError=message(e),schoolAccount=sessionRenewer.savedAccount()) } }
+        }
+    }
+    fun clearLoginError() { _state.update { it.copy(loginError=null,loginBlock=null) } }
+    fun clearSavedPassword() {
+        val updated=runCatching { sessionRenewer.clearSavedPassword() }.getOrNull()
+        _state.update { it.copy(schoolAccount=updated,message="已清除本机保存的密码") }
+    }
+    fun loginWithPassword(account:String,password:String,savePassword:Boolean,onSaved:(CampusConfig)->Unit={}) {
+        if("login" in _state.value.busy) return
+        _state.update { it.copy(busy=it.busy+"login",loginError=null,loginBlock=null,message=null) }
+        viewModelScope.launch {
+            try {
+                transactionAllowed()
+                check(!_state.value.transactionBusy && !_state.value.unresolvedWater && !_state.value.unresolvedLaundry) { "请先完成或核对当前订单，再更换学校账号" }
+                val result=sessionRenewer.loginWithPassword(account,password,savePassword,_state.value.campus.takeIf { it.configured })
+                commitCampusLogin(result.campus, result.account) { onSaved(it) }
+            } catch(e:CancellationException) {
+                throw e
+            } catch(e:SchoolLoginFailure) {
+                val block=(e as? SchoolLoginFailure.CannotLoginDirectly)?.block
+                _state.update {
+                    it.copy(
+                        loginError=e.message ?: "暂时无法直接登录，请稍后重试",
+                        loginBlock=block,
+                        loginClearPasswordTick=if(e.keepsTypedPassword) it.loginClearPasswordTick else it.loginClearPasswordTick+1
+                    )
+                }
+            } catch(e:Exception) {
+                _state.update { it.copy(loginError=message(e),loginBlock=null) }
+            } finally {
+                _state.update { it.copy(busy=it.busy-"login") }
+            }
         }
     }
     fun acceptLogin(c:CampusConfig,onSaved:()->Unit={}) = action("login") {
         transactionAllowed(); check(!_state.value.transactionBusy && !_state.value.unresolvedWater && !_state.value.unresolvedLaundry) { "请先完成或核对当前订单，再更换学校账号" }
+        sessionRenewer.onWebLoginSuccess()
+        commitCampusLogin(c, sessionRenewer.savedAccount()) { onSaved() }
+    }
+    private suspend fun commitCampusLogin(c:CampusConfig,account:SchoolAccount?,onSaved:(CampusConfig)->Unit) {
         cancelPowerMatching()
         val old=_state.value.campus
         val own=c.copy(dorm=PortalDormAddress.parse(c.portalDormAddress)?.shortRoom.orEmpty())
         val moved=PortalDormAddress.hasMoved(old.portalDormAddress,c.portalDormAddress)
-        val next=if(!moved && old.syscustid==c.syscustid && old.areaCode==c.areaCode) own.copy(dorm=old.dorm.ifBlank{own.dorm},buildingId=old.buildingId,meterId=old.meterId,portalDormAddress=c.portalDormAddress.ifBlank{old.portalDormAddress}) else own
-        val changed=old.syscustid!=c.syscustid || old.areaCode!=c.areaCode
+        val samePerson=old.configured && old.areaCode==c.areaCode && (
+            (old.cardUnionId.isNotBlank() && c.cardUnionId.isNotBlank() && old.cardUnionId==c.cardUnionId) ||
+                (old.syscustid==c.syscustid)
+            )
+        val next=if(!moved && samePerson) own.copy(dorm=old.dorm.ifBlank{own.dorm},buildingId=old.buildingId,meterId=old.meterId,portalDormAddress=c.portalDormAddress.ifBlank{old.portalDormAddress}) else own
+        val changed=!samePerson
         val water=if((changed || moved) && _state.value.water.access!=null) WaterSettings() else if(changed || moved) _state.value.water.copy(studentId="",schoolId="",machineId="",address=null,room="") else _state.value.water
         saveSettings(next,water)
-        _state.update { it.copy(campus=next,water=water,waterInspection=null,
+        _state.update { it.copy(campus=next,water=water,waterInspection=null,schoolAccount=account,loginError=null,loginBlock=null,
             cache=if(changed) BalanceCache(owner=next.owner,cardOwner=next.cardOwner) else {
-                val card=if(it.cache.cardOwner!=next.cardOwner) it.cache.copy(card=null,cardAt=0,cardOwner=next.cardOwner) else it.cache
+                val card=if(it.cache.cardOwner!=next.cardOwner) it.cache.copy(owner=next.owner,card=null,cardAt=0,cardOwner=next.cardOwner) else it.cache.copy(owner=next.owner,cardOwner=next.cardOwner)
                 if(moved) card.copy(power=null,powerAt=0) else card
             },cardError=null,powerError=null,webSession=null,dormSetup=DormSetup(),message="学校账号已保存") }
         attempts.clear();balanceRefresh.clear()
         matchPowerAutomatically()
         try {ensureWaterAccess(next)}catch(e:Exception){if(e is CancellationException)throw e;notice("学校账号已保存；热水自动连接暂未完成，请在宿舍页面重试")}
-        onSaved(); refresh(true)
+        onSaved(next); refresh(true)
     }
     private suspend fun ensureWaterAccess(c:CampusConfig) {
         transactionAllowed();check(!_state.value.unresolvedWater){"请先核对当前热水会话"}
