@@ -73,6 +73,22 @@ class LaundrySafetyTest {
         assertFalse(mayOpenPendingPayment(r.copy(order=order(status="20",paid="1")),account,account.id,"order1"))
         assertFalse(mayOpenPendingPayment(null,account,account.id,"order1"))
     }
+    @Test fun ujingAppPaymentHandoffRequiresOwnedUnpaidOrder() {
+        val created=CheckoutRecord(account.id,"device1",program.id,program.name,program.priceFen,
+            stage=CheckoutStage.CREATED,orderId="order1",order=order())
+        assertTrue(mayOpenUjingAppForPayment(created,account))
+        assertTrue(mayOpenUjingAppForPayment(created.copy(stage=CheckoutStage.PAYMENT_REQUESTED),account))
+        assertFalse(mayOpenUjingAppForPayment(created.copy(stage=CheckoutStage.CREATING),account))
+        assertFalse(mayOpenUjingAppForPayment(created.copy(stage=CheckoutStage.CANCELLATION_REQUESTED),account))
+        assertFalse(mayOpenUjingAppForPayment(created.copy(stage=CheckoutStage.COMPLETED),account))
+        assertFalse(mayOpenUjingAppForPayment(created.copy(orderId=null),account))
+        assertFalse(mayOpenUjingAppForPayment(created.copy(order=order(status="20",paid="1")),account))
+        assertFalse(mayOpenUjingAppForPayment(created,account.copy(id="other")))
+        assertFalse(mayOpenUjingAppForPayment(created,null))
+        assertFalse(mayOpenUjingAppForPayment(null,account))
+        assertEquals("com.midea.vm.washer",UJING_APP_PACKAGE)
+        assertEquals("ujing://index",UJING_APP_HOME_URI)
+    }
     @Test fun paidOrderCannotBeCancelled()=runTest {
         val api=Api();val c=LaundryCheckout(api,MemoryStore());c.create(account,snapshot(),program);api.detail=order(status="20",paid="1")
         assertTrue(runCatching {c.cancel(account)}.isFailure);assertEquals(0,api.cancels)
