@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import javax.net.ssl.HttpsURLConnection
@@ -97,6 +98,7 @@ class ApkInstaller(private val context: Context) {
         onProgress: (Int) -> Unit
     ): Result = withContext(Dispatchers.IO) {
         require(expectedVersionCode > 0) { "更新清单缺少有效版本号" }
+        validateApkDownloadUrl(url)
         val normalizedSha = expectedSha256?.trim()?.lowercase()
         require(normalizedSha != null && normalizedSha.matches(Regex("[0-9a-f]{64}"))) { "更新清单缺少有效 SHA-256 校验值" }
         clearDownloads()
@@ -219,4 +221,14 @@ class ApkInstaller(private val context: Context) {
     companion object {
         const val MAX_APK_BYTES = 200L * 1024 * 1024
     }
+}
+
+internal fun validateApkDownloadUrl(url: String) {
+    val trimmed = url.trim()
+    require(trimmed.isNotEmpty() && trimmed.length <= 2048 && trimmed.none(Char::isISOControl)) { "APK 地址无效" }
+    val u = URI(trimmed)
+    require(u.scheme == "https" && !u.host.isNullOrBlank() && u.userInfo == null && u.port == -1 && u.fragment == null) {
+        "APK 地址必须是标准 https 地址"
+    }
+    require(trimmed.substringBefore('?').endsWith(".apk", ignoreCase = true)) { "APK 地址需指向 .apk 文件" }
 }
