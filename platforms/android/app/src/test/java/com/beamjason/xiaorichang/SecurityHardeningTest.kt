@@ -58,6 +58,16 @@ class SecurityHardeningTest {
         assertTrue(rel.tag.length <= 64)
         assertTrue(rel.versionName.none(Char::isISOControl))
         assertTrue(rel.tag.none(Char::isISOControl))
+
+        val nullJson = JSONObject()
+            .put("versionCode", 41)
+            .put("versionName", JSONObject.NULL)
+            .put("tag", JSONObject.NULL)
+            .put("apk_url", "https://arousx.fun/campus-daily/app.apk")
+            .put("sha256", "a".repeat(64))
+        val nullRel = readSelfHostedRelease(nullJson, expectedHost = "arousx.fun")
+        assertEquals("v41", nullRel.versionName)
+        assertEquals("vv41", nullRel.tag)
     }
 
     @Test
@@ -86,5 +96,8 @@ class SecurityHardeningTest {
 
         val blankTrade = "method=alipay.trade.app.pay&sign=abc&biz_content=%7B%22out_trade_no%22%3A%22%20%22%2C%22total_amount%22%3A%223.00%22%7D"
         assertFalse(PaymentPolicy.validSigned(blankTrade, BigDecimal("10.00")))
+
+        val nullTrade = "method=alipay.trade.app.pay&sign=abc&biz_content=%7B%22out_trade_no%22%3Anull%2C%22total_amount%22%3A%223.00%22%7D"
+        assertFalse(PaymentPolicy.validSigned(nullTrade, BigDecimal("10.00")))
     }
 }

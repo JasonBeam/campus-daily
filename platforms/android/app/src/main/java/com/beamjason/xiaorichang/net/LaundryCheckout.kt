@@ -154,7 +154,7 @@ object PaymentPolicy {
         require(q["method"]=="alipay.trade.app.pay" && !q["sign"].isNullOrBlank())
         val biz=JSONObject(q["biz_content"] ?: error("missing amount"))
         if(biz.has("out_trade_no")) {
-            val tradeNo=biz.optString("out_trade_no")
+            val tradeNo=biz.opt("out_trade_no") as? String ?: error("invalid out_trade_no")
             require(tradeNo.isNotBlank() && tradeNo.length<=128 && tradeNo.none(Char::isISOControl))
         }
         val raw=biz.getString("total_amount")
