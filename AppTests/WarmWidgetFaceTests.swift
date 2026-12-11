@@ -12,8 +12,9 @@ import XCTest
 import Core
 @testable import XiaoRiChang
 
-/// 暖橙's widget face (`WarmWidgetFace`): the apricot palette, the electricity bar out of 100 度,
-/// red for low electricity only, and the mascot on every face with numbers.
+/// 暖橙's solid widget face (`WarmWidgetFace`): warm paper light / matte charcoal dark palette,
+/// orange reserved for the two SF Symbols, subtle hairline separator, zero drop shadow, and red
+/// for low electricity only.
 final class WarmWidgetFaceTests: XCTestCase {
     private func rgba(_ color: Color, dark: Bool = false) -> [Int] {
         let resolved = UIColor(color).resolvedColor(with:UITraitCollection(userInterfaceStyle:dark ? .dark : .light))
@@ -30,29 +31,26 @@ final class WarmWidgetFaceTests: XCTestCase {
 
     // MARK: Palette
 
-    func testWarmIsTheApricotPalette() {
+    func testWarmUsesRedesignedSolidPalette() {
         let p = CampusWidgetPalette.of(.warm)
-        XCTAssertEqual(rgba(p.group), hex(0xFFF4EB))
-        XCTAssertEqual(rgba(p.group, dark:true), hex(0x211812))
-        XCTAssertEqual(rgba(p.ink), hex(0x111111))
-        XCTAssertEqual(rgba(p.ink, dark:true), hex(0xF5F5F5))
-        XCTAssertEqual(rgba(p.ink2), hex(0x6B625C))
-        XCTAssertEqual(rgba(p.ink2, dark:true), hex(0x9A918A))
-        XCTAssertEqual(rgba(p.ink3), hex(0xA39A93))
-        XCTAssertEqual(rgba(p.ink3, dark:true), hex(0x5E554F))
-        XCTAssertEqual(rgba(p.accent), hex(0xF2600B))
-        XCTAssertEqual(rgba(p.accent, dark:true), hex(0xFF7A2E))
-        XCTAssertEqual(rgba(p.accentText), hex(0xC2470A))
-        XCTAssertEqual(rgba(p.accentText, dark:true), hex(0xFF8A45))
-        XCTAssertEqual(rgba(p.redLarge), hex(0xE5332A))
+        XCTAssertEqual(rgba(p.group), hex(0xF7F5F2))
+        XCTAssertEqual(rgba(p.group, dark:true), hex(0x1A1A1D))
+        XCTAssertEqual(rgba(p.ink), hex(0x151517))
+        XCTAssertEqual(rgba(p.ink, dark:true), hex(0xF5F5F7))
+        XCTAssertEqual(rgba(p.ink2), hex(0x66666B))
+        XCTAssertEqual(rgba(p.ink2, dark:true), hex(0x9A9AA2))
+        XCTAssertEqual(rgba(p.ink3), hex(0x96969C))
+        XCTAssertEqual(rgba(p.ink3, dark:true), hex(0x6C6C74))
+        XCTAssertEqual(rgba(p.separator), hex(0x000000, alpha:0.08))
+        XCTAssertEqual(rgba(p.separator, dark:true), hex(0xFFFFFF, alpha:0.11))
+        XCTAssertEqual(rgba(p.icon), hex(0xD9500A))
+        XCTAssertEqual(rgba(p.icon, dark:true), hex(0xFF7A2E))
+        XCTAssertEqual(rgba(p.redLarge), hex(0xD92D20))
         XCTAssertEqual(rgba(p.redLarge, dark:true), hex(0xFF453A))
-        XCTAssertEqual(rgba(p.separator), hex(0x6B625C, alpha:0.18))
-        XCTAssertEqual(rgba(p.separator, dark:true), hex(0xFFFFFF, alpha:0.10))
-        XCTAssertEqual(rgba(p.track), hex(0xF2600B, alpha:0.16))
-        XCTAssertEqual(rgba(p.track, dark:true), hex(0xFF7A2E, alpha:0.22))
-        XCTAssertEqual(rgba(p.lowTrack), hex(0xE5332A, alpha:0.16))
-        XCTAssertEqual(rgba(p.icon), rgba(p.accent), "bolt and creditcard in accent")
-        XCTAssertEqual(rgba(p.icon, dark:true), rgba(p.accent, dark:true))
+        XCTAssertEqual(rgba(p.notice), hex(0xC2470A))
+        XCTAssertEqual(rgba(p.notice, dark:true), hex(0xFF8A45))
+        XCTAssertEqual(rgba(p.accentText), rgba(p.notice))
+        XCTAssertEqual(rgba(p.accentText, dark:true), rgba(p.notice, dark:true))
     }
 
     func testClearKeepsItsPalette() {
@@ -80,14 +78,10 @@ final class WarmWidgetFaceTests: XCTestCase {
         XCTAssertEqual(WarmWidgetFace.Content.of(.placeholderFace, medium:false), .numbers, "the grey bars keep the layout")
     }
 
-    func testTheMascotIsOnEveryFaceWithNumbers() {
-        XCTAssertTrue(WarmWidgetFace.Content.numbers.cornerMascot)
-        XCTAssertTrue(WarmWidgetFace.Content.cardOnly.cornerMascot)
-        XCTAssertFalse(WarmWidgetFace.Content.signedOut.cornerMascot, "signed out draws its own, larger")
-        XCTAssertFalse(WarmWidgetFace.Content.firstRead.cornerMascot)
-        XCTAssertEqual(WarmWidgetFace.signedOutMascot(medium:false), 40)
-        XCTAssertEqual(WarmWidgetFace.signedOutMascot(medium:true), 64)
-        XCTAssertEqual(WarmWidgetFace.cornerMascot, 20)
+    func testLevelLowAndExpiredAreMutuallyExclusive() {
+        XCTAssertEqual(WarmWidgetFace.Level.of(model(power:"6.8")), .low)
+        XCTAssertEqual(WarmWidgetFace.Level.of(model()), .normal)
+        XCTAssertEqual(WarmWidgetFace.Level.of(model(.expired, power:"6.8")), .expired, "expired greys, never red")
     }
 
     /// How much ink a line of text puts on white, at 1×.
@@ -106,57 +100,15 @@ final class WarmWidgetFaceTests: XCTestCase {
     }
 
     /// The signed-out lines are PingFang SC Semibold: the system font's semibold falls back to a
-    /// lighter Han weight, so 「登录后显示余额和电量」 looked regular.
+    /// lighter Han weight, and the lines read as regular.
     @MainActor func testTheSignedOutLinesAreSemiboldInChinese() {
         let line = "登录后显示余额和电量"
-        for size: CGFloat in [15, 17] {
+        for size: CGFloat in [15.5, 17.5] {
             let face = ink(Text(line).font(WarmWidgetFace.signedOutFont(size)))
             let pingFangSemibold = ink(Text(line).font(.custom("PingFangSC-Semibold", fixedSize:size)))
             let systemSemibold = ink(Text(line).font(.system(size:size, weight:.semibold)))
             XCTAssertGreaterThan(pingFangSemibold, systemSemibold, "the system font's semibold is lighter in Chinese")
             XCTAssertEqual(face, pingFangSemibold, "\(size) pt")
         }
-    }
-
-    /// Accented, tinted and clear Home Screens draw no mascot at all, in the corner or signed out.
-    func testTheMascotIsDrawnOnlyInFullColor() {
-        XCTAssertTrue(WarmWidgetFace.drawsMascot(.fullColor))
-        XCTAssertFalse(WarmWidgetFace.drawsMascot(.accented))
-        XCTAssertFalse(WarmWidgetFace.drawsMascot(.vibrant))
-    }
-
-    // MARK: Bar and level
-
-    func testTheBarIsWhatIsLeftOutOf100Clamped() {
-        XCTAssertEqual(WarmWidgetFace.barFill(model()), 0.426, accuracy:0.0001)
-        XCTAssertEqual(WarmWidgetFace.barFill(model(power:"0")), 0)
-        XCTAssertEqual(WarmWidgetFace.barFill(model(power:"100")), 1)
-        XCTAssertEqual(WarmWidgetFace.barFill(model(power:"182.5")), 1, "over 100 度: full")
-        XCTAssertEqual(WarmWidgetFace.barFill(model(power:"-3")), 0, "below 0: empty")
-        XCTAssertEqual(WarmWidgetFace.barFill(model(power:nil)), 0, "no reading: the track alone")
-        XCTAssertEqual(WarmWidgetFace.barFill(.placeholderFace), 0, "loading: the track alone")
-    }
-
-    func testLowElectricityTurnsTheNumberBarAndTrackRed() {
-        let low = model(power:"4.8")
-        XCTAssertEqual(WarmWidgetFace.Level.of(low), .low)
-        XCTAssertEqual(WarmWidgetFace.Level.of(model()), .normal)
-        XCTAssertEqual(WarmWidgetFace.Level.of(model(.expired, power:"4.8")), .expired, "expired greys, never red")
-        let p = CampusWidgetPalette.warm
-        XCTAssertEqual(rgba(WarmWidgetFace.Level.low.number(p)), rgba(p.redLarge))
-        XCTAssertEqual(rgba(WarmWidgetFace.Level.low.unit(p)), rgba(p.redLarge))
-        XCTAssertEqual(rgba(WarmWidgetFace.Level.low.fill(p)), rgba(p.redLarge))
-        XCTAssertEqual(rgba(WarmWidgetFace.Level.low.track(p)), rgba(p.lowTrack))
-        XCTAssertEqual(rgba(WarmWidgetFace.Level.normal.number(p)), rgba(p.ink))
-        XCTAssertEqual(rgba(WarmWidgetFace.Level.normal.unit(p)), rgba(p.ink2))
-        XCTAssertEqual(rgba(WarmWidgetFace.Level.normal.fill(p)), rgba(p.accent))
-        XCTAssertEqual(rgba(WarmWidgetFace.Level.normal.track(p)), rgba(p.track))
-        XCTAssertEqual(rgba(WarmWidgetFace.Level.expired.number(p)), rgba(p.ink3))
-        XCTAssertEqual(rgba(WarmWidgetFace.Level.expired.fill(p)), rgba(p.ink3))
-    }
-
-    func testTheSmallFaceSwapsTheBarForTheFooterOnlyWhenStale() {
-        XCTAssertTrue(WarmWidgetFace.smallShowsBar(model()))
-        XCTAssertFalse(WarmWidgetFace.smallShowsBar(model(.stale)))
     }
 }

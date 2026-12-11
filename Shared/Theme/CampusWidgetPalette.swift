@@ -33,21 +33,22 @@ struct CampusWidgetPalette: Sendable {
         return dynamic((part(light, 16), part(light, 8), part(light, 0), lightAlpha),
                        (part(dark, 16), part(dark, 8), part(dark, 0), darkAlpha))
     }
-    private static let warmAccent = hex(0xF2600B, dark:0xFF7A2E)
+    private static let warmAccent = hex(0xD9500A, dark:0xFF7A2E)
     private static let warmAccentText = hex(0xC2470A, dark:0xFF8A45)
+    private static let warmRed = hex(0xD92D20, dark:0xFF453A)
     private static let red = hex(0xE5332A, dark:0xFF453A)
 
-    /// The apricot face: ink2 5.5 / 5.6:1 and accentText 4.6 / 7.5:1 on `group`; red is for
-    /// large numbers only (4.0 / 5.1:1).
+    /// 暖橙 solid widget face: warm paper light / matte charcoal dark, orange reserved for the two
+    /// SF Symbols (`icon`), subtle hairline separator, high-contrast numbers and >= 4.7:1 notice text.
     static let warm = CampusWidgetPalette(
-        group:hex(0xFFF4EB, dark:0x211812),
-        ink:hex(0x111111, dark:0xF5F5F5),
-        ink2:hex(0x6B625C, dark:0x9A918A),
-        ink3:hex(0xA39A93, dark:0x5E554F),
-        separator:hex(0x6B625C, 0.18, dark:0xFFFFFF, 0.10),
-        accent:warmAccent, accentText:warmAccentText, redLarge:red,
-        track:hex(0xF2600B, 0.16, dark:0xFF7A2E, 0.22),
-        lowTrack:hex(0xE5332A, 0.16, dark:0xFF453A, 0.16),
+        group:hex(0xF7F5F2, dark:0x1A1A1D),
+        ink:hex(0x151517, dark:0xF5F5F7),
+        ink2:hex(0x66666B, dark:0x9A9AA2),
+        ink3:hex(0x96969C, dark:0x6C6C74),
+        separator:hex(0x000000, 0.08, dark:0xFFFFFF, 0.11),
+        accent:warmAccent, accentText:warmAccentText, redLarge:warmRed,
+        track:hex(0xD9500A, 0.16, dark:0xFF7A2E, 0.22),
+        lowTrack:hex(0xD92D20, 0.16, dark:0xFF453A, 0.16),
         notice:warmAccentText, icon:warmAccent, numberDesign:.rounded)
 
     static let clear = CampusWidgetPalette(
