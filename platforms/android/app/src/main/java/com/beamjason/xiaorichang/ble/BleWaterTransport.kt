@@ -157,8 +157,8 @@ class BleWaterTransport(private val context:Context):WaterTransport {
             gatt=chosen.connectGatt(context,false,callback,BluetoothDevice.TRANSPORT_LE)
         }
         return try {
-            withTimeout(12_000) { connected.await() }
-            withTimeout(8_000) { ready.await() }
+            withTimeoutOrNull(12_000) { connected.await() } ?: error("BLE 连接超时")
+            withTimeoutOrNull(8_000) { ready.await() } ?: error("水控服务准备超时")
             synchronized(this){check(token==generation && !linkLost){"BLE 连接中断"};readyAddress=chosen.address}
             support.event("gatt-ready");chosen.address
         } catch(t:Throwable) { support.event("connect-failed");disconnect();throw t }
@@ -197,7 +197,7 @@ class BleWaterTransport(private val context:Context):WaterTransport {
             check(initiated) { "水控写入未开始" }
             val command=when {bytes.contentEquals(byteArrayOf(0xAA.toByte()))->1;bytes.size==15->2;bytes.size==5 && bytes[0]==0xAC.toByte()->3;else->0}
             support.event("write",mapOf("command" to command))
-            val pair=withTimeout(10_000) { current.ack.await(); current.frame.await() }
+            val pair=withTimeoutOrNull(10_000) { current.ack.await(); current.frame.await() } ?: error("水控响应超时")
             return pair
         } finally { synchronized(this) { if(exchange===current) exchange=null } }
     }

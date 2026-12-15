@@ -4,6 +4,7 @@ import com.beamjason.xiaorichang.ble.resolveWaterIdentity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -120,6 +121,15 @@ class WaterIdentityResolverTest {
             {byteArrayOf(0xA5.toByte())},{disconnected++})}
         assertTrue(result.exceptionOrNull() is com.beamjason.xiaorichang.ble.RememberedWaterControllerBusy)
         assertEquals(1,disconnected)
+    }
+    @Test fun innerProbeTimeoutOnRememberedAddressFallsBackToScan()=runTest {
+        val calls=mutableListOf<String>();var scans=0;var disconnected=0
+        val result=resolveWaterIdentity("AABBCCDD","old",{scans++;listOf("new")},
+            {calls+=it;if(it=="old")withTimeout(12_000){delay(12_500)};frame("AABBCCDD")},
+            {disconnected++})
+        assertEquals("new",result.address)
+        assertEquals(listOf("old","new"),calls)
+        assertEquals(1,scans);assertEquals(1,disconnected)
     }
     @Test fun excessiveCandidatesDoNotTriggerUnboundedProbing()=runTest {
         var count=0

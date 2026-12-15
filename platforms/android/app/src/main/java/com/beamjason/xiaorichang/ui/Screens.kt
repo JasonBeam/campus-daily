@@ -259,6 +259,7 @@ fun WaterScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,in
             if(s.pendingWaterHistory>0)Hint("已保留 ${s.pendingWaterHistory} 笔费用待核对记录，可到学校官方热水消费明细核对。")
         }
         Column(Modifier.widthIn(max=560.dp).fillMaxWidth().align(Alignment.CenterHorizontally).padding(horizontal=20.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(10.dp),horizontalAlignment=Alignment.CenterHorizontally) {
+            s.waterError?.let { Hint(it, error=true) }
             ActionButton(if(!s.water.configured)"配置宿舍与水控" else if(finish)"结束并结算" else if(start)"开始洗澡" else "开始下一次洗澡",enabled=!s.storageIssue && !s.transactionBusy,busy="water" in s.busy,aligned=true) {if(!s.water.configured)navigate("dorm") else operate(finish)}
             Hint(if(finish)"结算完成前，请留在水控附近。" else "授权后，按水控上的出水键。")
         }
