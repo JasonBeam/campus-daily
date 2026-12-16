@@ -32,7 +32,7 @@ data class CardRecordsUiState(
 )
 data class CampusUiState(val campus:CampusConfig=CampusConfig(),val water:WaterSettings=WaterSettings(),val account:UjingAccount?=null,
     val washers:List<SavedWasher> = emptyList(),val selectedWasher:String?=null,val washer:WasherSnapshot?=null,val cache:BalanceCache=BalanceCache(),
-    val cardError:String?=null,val powerError:String?=null,val washerError:String?=null,val waterSession:ShowerSession?=null,
+    val cardError:String?=null,val powerError:String?=null,val washerError:String?=null,val waterError:String?=null,val waterSession:ShowerSession?=null,
     val checkout:CheckoutRecord?=null,val busy:Set<String> = emptySet(),val message:String?=null,val storageIssue:Boolean=false,
     val dormSetup:DormSetup=DormSetup(),val powerSetup:PowerSetup=PowerSetup(),val webSession:CampusWebSession?=null,
     val matchingPower:Boolean=false,val powerChoices:List<CampusPowerCandidate> = emptyList(),val powerMatchIssue:String?=null,
@@ -161,8 +161,15 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         _state.update { it.copy(busy=it.busy+key,message=null) }
         viewModelScope.launch {
             try { block() }
-            catch(e:CancellationException) { throw e }
-            catch(e:Exception) { _state.update { it.copy(message=message(e)) } }
+            catch(e:CancellationException) {
+                if(e !is TimeoutCancellationException) throw e
+                val msg="操作超时，请靠近设备或检查网络后重试"
+                _state.update { it.copy(message=msg,waterError=if(key=="water") msg else it.waterError) }
+            }
+            catch(e:Exception) {
+                val msg=message(e)
+                _state.update { it.copy(message=msg,waterError=if(key=="water") msg else it.waterError) }
+            }
             finally { _state.update { it.copy(busy=it.busy-key,waterSession=waterController.session,checkout=checkoutController?.record,
                 storageIssue=it.storageIssue || waterController.blocked || checkoutController?.blocked==true) } }
         }
@@ -496,7 +503,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                         if(frame.contentEquals(byteArrayOf(0xA5.toByte()))) { sawBusy=true; null }
                         else com.beamjason.xiaorichang.core.WaterProtocol.identity(frame)
                     }
-                } catch(e:CancellationException){throw e}
+                } catch(e:CancellationException){if(e !is TimeoutCancellationException)throw e;null}
                   catch(_:Exception){null}
                 finally {transport.disconnect()}
                 check(stillCurrent()){ "宿舍已变化，请重新扫描" }
@@ -595,7 +602,10 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
             val next=water.copy(address=verified.address)
             saveSettings(current.campus,next)
             _state.update{it.copy(water=next,waterInspection="已找到本宿舍水控，编号已核对。")}
-        } catch(e:CancellationException){throw e}
+        } catch(e:CancellationException){
+            if(e !is TimeoutCancellationException)throw e
+            _state.update{it.copy(waterInspection="核对水控超时，请靠近设备后重试")};throw e
+        }
           catch(e:Exception){_state.update{it.copy(waterInspection=message(e))};throw e}
         finally {transport.disconnect()}
     }
@@ -610,6 +620,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         return stored
     }
     fun operateWater(finish:Boolean) = action("water") {
+        _state.update { it.copy(waterError=null) }
         transactionAllowed(); check(!_state.value.busy.contains("verify"))
         if(!finish && _state.value.water.access!=null)ensureWaterAccess(_state.value.campus)
         val w=_state.value.water; require(w.configured) { "请先选择宿舍和水控" }
@@ -626,7 +637,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
     private suspend fun verifyShowerBalance(c:CampusConfig) {
         require(c.configured) { "请先登录学校账号，核对校园卡余额" }
         val (used,read)=try { withAutoRenew(c) { campusApi.showerBalanceRead(it) } }
-            catch(e:CancellationException){throw e}
+            catch(e:CancellationException){if(e !is TimeoutCancellationException)throw e;error("核验校园卡余额超时，请检查网络后重试")}
             catch(e:Exception){
                 val detail=e.message?.takeIf { it.contains("重新登录") || it.contains("校园卡") }
                 error(detail ?: "暂时无法核验校园卡余额，请检查网络或重新登录后再开始洗澡")
