@@ -1,5 +1,6 @@
 package com.beamjason.xiaorichang.net
 
+import com.beamjason.xiaorichang.core.AmmeterProtocol
 import com.beamjason.xiaorichang.core.WaterProtocol
 import com.beamjason.xiaorichang.core.secureRandomWaterSuffix
 import com.beamjason.xiaorichang.data.CardRecord
@@ -20,8 +21,9 @@ import kotlinx.coroutines.coroutineScope
 data class CampusConfig(val syscustid:String = "", val token:String = "", val areaCode:String = "", val custid:String = "",
                         val timestamp:String = "", val userAgent:String = "", val dorm:String = "",
                         val buildingId:String = "", val meterId:String = "", val campusVersion:String = "v1.1.55",
-                        val portalDormAddress:String="", val cardUnionId:String="") {
+                        val portalDormAddress:String="", val cardUnionId:String="", val bleMeterName:String="") {
     val configured get() = listOf(syscustid,token,areaCode).all { it.isNotBlank() }
+    val isBleAmmeter get() = buildingId == AmmeterProtocol.BLE_BUILDING_ID
     val owner get() = java.security.MessageDigest.getInstance("SHA-256").digest("$syscustid|$areaCode".toByteArray()).joinToString("") { "%02x".format(it) }
     val cardOwner get() = java.security.MessageDigest.getInstance("SHA-256").digest("$syscustid|$areaCode|$custid|$cardUnionId".toByteArray()).joinToString("") { "%02x".format(it) }
     fun sameCardSession(other:CampusConfig) = syscustid==other.syscustid && areaCode==other.areaCode && custid==other.custid && cardUnionId==other.cardUnionId && token==other.token

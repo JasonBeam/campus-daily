@@ -17,4 +17,12 @@ class BlePermissionActionTest {
         assertFalse(mayResumeBleAction("","water"))
         assertFalse(mayResumeBleAction("unknown","dorm"))
     }
+    @Test fun blePowerActionsMatchAllowedPages() {
+        assertTrue(mayResumeBleAction("scanPower","powerSetup"))
+        assertTrue(mayResumeBleAction("readPower","powerSetup"))
+        assertFalse(mayResumeBleAction("scanPower","water"))
+        assertTrue(mayResumeBleAction("refreshPower",""))
+        assertTrue(mayResumeBleAction("refreshPower","powerSetup"))
+        assertFalse(mayResumeBleAction("refreshPower","water"))
+    }
 }

@@ -4,5 +4,7 @@ package com.beamjason.xiaorichang.ble
 fun mayResumeBleAction(action:String,page:String):Boolean = when(action) {
     "start", "finish", "inspect", "review" -> page=="water"
     "scan" -> page=="dorm"
+    "scanPower", "readPower" -> page=="powerSetup"
+    "refreshPower" -> page.isEmpty() || page=="powerSetup"
     else -> false
 }
