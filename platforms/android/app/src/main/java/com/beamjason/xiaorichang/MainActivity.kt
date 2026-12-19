@@ -32,6 +32,8 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.beamjason.xiaorichang.data.*
+import com.beamjason.xiaorichang.widget.CampusAppWidgetProvider
+import com.beamjason.xiaorichang.widget.CampusWidgetWorker
 import com.beamjason.xiaorichang.ble.mayResumeBleAction
 import com.beamjason.xiaorichang.ui.*
 import com.beamjason.xiaorichang.net.PaymentDestination
@@ -47,7 +49,7 @@ class MainActivity:ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if(Build.VERSION.SDK_INT>=29) window.isNavigationBarContrastEnforced=false
-        setContent { NativeTheme { CampusApp(this) } }
+        setContent { val themeStore = remember { ThemeStore(this) }; val appTheme by themeStore.theme.collectAsStateWithLifecycle(); NativeTheme(appTheme = appTheme) { CampusApp(this, themeStore = themeStore) } }
     }
 }
 private data class PendingPayment(val destination:PaymentDestination.Checkout,val accountId:String,val orderId:String)
@@ -55,14 +57,16 @@ private data class PendingInstall(val file:java.io.File,val versionCode:Int,val 
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel()) {
+private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:CampusViewModel=viewModel()) {
     val state by vm.state.collectAsStateWithLifecycle()
     val backdrop=rememberLayerBackdrop()
     val appearance=remember {activity.getSharedPreferences("appearance",android.content.Context.MODE_PRIVATE)}
     var glassEnabled by remember {mutableStateOf(appearance.getBoolean("glass",true))}
     var mode by remember {mutableStateOf(glassMode(activity,glassEnabled))}
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    var page by rememberSaveable { mutableStateOf(if(state.setupCount==0) "setup" else "") }
+    val initialRoute = remember { activity.intent?.getStringExtra(CampusAppWidgetProvider.EXTRA_OPEN_ROUTE)?.takeIf { it.isNotBlank() } }
+    var page by rememberSaveable { mutableStateOf(initialRoute ?: if(state.setupCount==0) "setup" else "") }
+    LaunchedEffect(Unit) { CampusWidgetWorker.schedule(activity) }
     val scope=rememberCoroutineScope();val snackbar=remember { SnackbarHostState() }
     val laundryReminders=remember {LaundryReminders(activity)}
     var remindersEnabled by remember {mutableStateOf(laundryReminders.enabled)}
@@ -84,16 +88,32 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
     val permissions=remember { if(Build.VERSION.SDK_INT>=31) arrayOf(Manifest.permission.BLUETOOTH_SCAN,Manifest.permission.BLUETOOTH_CONNECT) else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION) }
     // A recreated Activity must not replay a previously requested transaction.
     var pendingBle by remember { mutableStateOf("") }
+    var pendingBleCandidate by remember { mutableStateOf<com.beamjason.xiaorichang.ble.BleCandidate?>(null) }
+    fun runBleAction(action:String) {
+        when(action) {
+            "scan"->vm.scanWater()
+            "inspect"->vm.inspectConfiguredWater()
+            "review"->vm.reviewWater()
+            "start"->vm.operateWater(false)
+            "finish"->vm.operateWater(true)
+            "scanPower"->vm.scanBleAmmeters()
+            "readPower"->{ pendingBleCandidate?.let { cand -> pendingBleCandidate=null; vm.bindAndReadBleAmmeter(cand) } }
+            "refreshPower"->vm.refreshBleAmmeter()
+        }
+    }
     val bleLauncher=rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val allowed=permissions.all { p -> ContextCompat.checkSelfPermission(activity,p)==PackageManager.PERMISSION_GRANTED }
         val operation=pendingBle;pendingBle=""
-        if(allowed && mayResumeBleAction(operation,page)) when(operation) {"scan"->vm.scanWater();"inspect"->vm.inspectConfiguredWater();"review"->vm.reviewWater();"start"->vm.operateWater(false);"finish"->vm.operateWater(true)}
-        else if(allowed) vm.notice("权限已更新，请回到原页面重新操作")
-        else vm.notice(if(Build.VERSION.SDK_INT>=31) "需要附近设备权限才能连接热水水控，可在系统设置中允许" else "此安卓版本需要定位权限来查找蓝牙水控，可在系统设置中允许")
+        if(allowed && mayResumeBleAction(operation,page)) runBleAction(operation)
+        else {
+            if(operation=="readPower") pendingBleCandidate=null
+            if(allowed) vm.notice("权限已更新，请回到原页面重新操作")
+            else vm.notice(if(Build.VERSION.SDK_INT>=31) "需要附近设备权限才能使用蓝牙设备，可在系统设置中允许" else "此安卓版本需要定位权限来查找蓝牙设备，可在系统设置中允许")
+        }
     }
     fun withBle(action:String) {
         if(permissions.any { ContextCompat.checkSelfPermission(activity,it)!=PackageManager.PERMISSION_GRANTED }) { pendingBle=action;bleLauncher.launch(permissions) }
-        else when(action) {"scan"->vm.scanWater();"inspect"->vm.inspectConfiguredWater();"review"->vm.reviewWater();"start"->vm.operateWater(false);"finish"->vm.operateWater(true)}
+        else runBleAction(action)
     }
     fun exportDiagnostics() {scope.launch {
         try {
@@ -286,7 +306,6 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
     LaunchedEffect(Unit) {vm.resume()}
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {scope.launch{updates.check()};vm.resume();laundryReminders.restore();mode=glassMode(activity,glassEnabled);ujingAppInstalled=isUjingAppInstalled(activity)}
     LaunchedEffect(page,tab,state.campus.owner,state.water.hasPlatform) {
-        if(page=="powerSetup" && state.campus.configured)vm.loadPower()
         if(page=="dorm" && state.campus.configured && state.water.hasPlatform && state.dormSetup.levels.isEmpty())vm.loadDorm()
         if(page=="laundry")vm.refreshWasher()
         if(tab==1 && page.isBlank() && state.campus.configured)vm.loadCardRecords(false)
@@ -325,7 +344,15 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
             "water"->WaterScreen(state,padding,::navigate,inspect={withBle("inspect")},review={withBle("review")}){finish->withBle(if(finish)"finish" else "start")}
             "setup"->SetupScreen(state,padding,::navigate)
             "dorm"->DormScreen(state,padding,vm,{withBle("scan")},::importPlatform,::navigate,onSaved={if(page=="dorm"){tab=0;page=""}})
-            "powerSetup"->PowerSetupScreen(state,padding,vm,::navigate)
+            "powerSetup"->PowerSetupScreen(
+                state,
+                padding,
+                vm,
+                ::navigate,
+                onScanBle={ withBle("scanPower") },
+                onReadBle={ candidate -> pendingBleCandidate=candidate; withBle("readPower") },
+                onRefreshBle={ withBle("refreshPower") }
+            )
             "washerSetup"->WasherSetupScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder),::navigate,::scan,::pickWasherPhoto)
             "laundryLogin"->LaundryLoginScreen(state,padding,vm)
             "laundry"->LaundryScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder,{vm.refreshOrder()},vm::cancelOrder,::payOrder,vm::createImmediateOrder,if(ujingAppInstalled)::openUjingAppForPayment else null),::navigate,::scan,::pickWasherPhoto)
@@ -348,18 +375,27 @@ private fun CampusApp(activity:ComponentActivity,vm:CampusViewModel=viewModel())
             "webLogin"->Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(horizontal=12.dp)) {OfficialBrowser(onLogin={value->vm.acceptLogin(value){page=if(vm.state.value.water.configured)"" else if(value.portalDormAddress.isNotBlank())"dorm" else "setup"}},onError=vm::notice)}
             "import"->Page(padding){Group {Text("导入一次热水配置",style=MaterialTheme.typography.titleLarge);Hint("选择开发者提供的平台配置，或你本人的 waterconfig 文件。之后通过学校账号选择自己的宿舍。");ActionButton("选择配置文件",onClick=::import)}}
             else->when(tab) {
-                0->HomeScreen(state,padding,::navigate){
-                    if(!state.campus.configured && state.checkout?.orderId==null) vm.notice("请先登录学校账号")
-                    else {
-                        vm.refresh(true)
-                        if(state.checkout?.orderId!=null) vm.refreshOrder(true)
-                    }
-                }
+                0->HomeScreen(
+                    state,
+                    padding,
+                    ::navigate,
+                    refresh={
+                        if(!state.campus.configured && !state.campus.isBleAmmeter && state.checkout?.orderId==null) vm.notice("请先登录学校账号")
+                        else {
+                            if(state.campus.configured) vm.refresh(true)
+                            if(state.campus.isBleAmmeter && permissions.all { ContextCompat.checkSelfPermission(activity,it)==PackageManager.PERMISSION_GRANTED }) {
+                                vm.refreshBleAmmeter()
+                            }
+                            if(state.checkout?.orderId!=null) vm.refreshOrder(true)
+                        }
+                    },
+                    refreshBlePower={ withBle("refreshPower") }
+                )
                 1->OrdersScreen(state,padding,::navigate,{
                     if(state.checkout?.orderId!=null) vm.refreshOrder(true)
                     if(state.campus.configured) vm.loadCardRecords(true)
                 },vm::cancelOrder,::payOrder,{vm.loadCardRecords(true)},vm::loadMoreCardRecords,vm::setSpendSpan,vm::toggleSpendCategory)
-                else->DevicesScreen(state,padding,::navigate,remindersEnabled,updateState.url!=null,vm::unlockDebtShower){vm.setAllowsDebtShower(it)}
+                else->DevicesScreen(state,padding,::navigate,remindersEnabled,updateState.url!=null,vm::unlockDebtShower,themeStore,vm::notice){vm.setAllowsDebtShower(it)}
             }
         }
         }

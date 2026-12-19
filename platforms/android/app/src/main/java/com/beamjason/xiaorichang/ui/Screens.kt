@@ -41,7 +41,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.Dp
 import com.beamjason.xiaorichang.data.*
 import com.beamjason.xiaorichang.net.*
+import com.beamjason.xiaorichang.ble.BleCandidate
 import com.beamjason.xiaorichang.ble.ShowerStage
+import com.beamjason.xiaorichang.core.AmmeterProtocol
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -113,25 +115,43 @@ fun NavRow(title:String,detail:String,icon:ImageVector=Icons.Default.Settings,do
 }
 
 @Composable
-fun HomeScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,refresh:()->Unit) {
+fun HomeScreen(
+    s:CampusUiState,
+    padding:PaddingValues,
+    navigate:(String)->Unit,
+    refresh:()->Unit,
+    refreshBlePower:()->Unit={}
+) {
     RefreshablePage(
         isRefreshing=s.busy.any {it in setOf("card","power","orderRefresh")},
         onRefresh=refresh,
         padding=padding
     ) {
-            NativeText(s.campus.dorm.ifBlank { "尚未选择宿舍" },style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
+            NativeText(s.campus.dorm.ifBlank { s.campus.bleMeterName.ifBlank { "尚未选择宿舍" } },style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
             Group(padding=PaddingValues(start=16.dp,end=16.dp,top=6.dp,bottom=16.dp),spacing=16.dp) {
                 Row(verticalAlignment=Alignment.CenterVertically) {
                     NativeText("双余额",style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
+                    if(s.campus.isBleAmmeter) {
+                        PlainAction("蓝牙查电"){refreshBlePower()}
+                        Spacer(Modifier.width(4.dp))
+                    }
                     PlainAction(if(s.campus.buildingId.isBlank())"绑定电表" else "电表设置"){navigate("powerSetup")}
                 }
                 BoxWithConstraints {
                     val power:@Composable (Modifier)->Unit={ m -> Column(m,verticalArrangement=Arrangement.spacedBy(10.dp)) {
-                        NativeText("宿舍电量",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
-                        MetricValue(s.cache.power?.remaining?.let(::money) ?: "—","度")
-                        Column(verticalArrangement=Arrangement.spacedBy(5.dp)) {
-                            Hint("电费 "+(s.cache.power?.balance?.let {"¥${money(it)}"} ?: "未获取"))
-                            Hint("昨日 "+(s.cache.power?.yesterday?.let {"${money(it)} 度"} ?: "未返回"))
+                        NativeText(if(s.campus.isBleAmmeter) "电费余额" else "宿舍电量",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                        if(s.campus.isBleAmmeter) {
+                            MetricValue(s.cache.power?.balance?.let(::money) ?: "—","元")
+                            Column(verticalArrangement=Arrangement.spacedBy(5.dp)) {
+                                Hint("表计读数 "+(s.cache.power?.remaining?.let { "$it 度" } ?: "未获取"))
+                                Hint("蓝牙直连 · "+s.campus.bleMeterName.ifBlank { s.cache.power?.room ?: "电表" })
+                            }
+                        } else {
+                            MetricValue(s.cache.power?.remaining?.let(::money) ?: "—","度")
+                            Column(verticalArrangement=Arrangement.spacedBy(5.dp)) {
+                                Hint("电费 "+(s.cache.power?.balance?.let {"¥${money(it)}"} ?: "未获取"))
+                                Hint("昨日 "+(s.cache.power?.yesterday?.let {"${money(it)} 度"} ?: "未返回"))
+                            }
                         }
                         Hint(if("power" in s.busy)"正在更新…" else if(s.cache.powerAt>0)"${if(s.powerError!=null)"上次" else "查询"} ${clock(s.cache.powerAt)}" else "尚未查询")
                         s.powerError?.let {Hint(it,true)}
@@ -300,7 +320,7 @@ private fun DebtShowerUnlockDialog(open:Boolean,code:String,onCodeChange:(String
 
 @Composable
 private fun DebtShowerSectionCard(allowsDebt:Boolean,turnOffUnstored:Boolean,onSetAllowsDebt:(Boolean)->Unit,rounded:Boolean) {
-    val noticeColor=if(isSystemInDarkTheme()) Color(0xFFFF9F0A) else Color(0xFFB25000)
+    val noticeColor=LocalCampusTokens.current.notice
     if(rounded) {
         Spacer(Modifier.height(17.dp))
         Surface(shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surface) {
@@ -334,7 +354,7 @@ private fun DebtShowerSectionCard(allowsDebt:Boolean,turnOffUnstored:Boolean,onS
 }
 
 @Composable
-fun DevicesScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,remindersEnabled:Boolean=false,hasUpdate:Boolean=false,onUnlockDebtShower:(String)->Boolean={false},onSetAllowsDebtShower:(Boolean)->Unit={}) {
+fun DevicesScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,remindersEnabled:Boolean=false,hasUpdate:Boolean=false,onUnlockDebtShower:(String)->Boolean={false},themeStore:ThemeStore?=null,onNotice:(String)->Unit={},onSetAllowsDebtShower:(Boolean)->Unit={}) {
     val visit=remember { DebtShowerVisit() }
     val haptic=LocalHapticFeedback.current
     var rowShown by remember { mutableStateOf(s.allowsDebtShower || s.debtShowerTurnOffUnstored) }
@@ -343,7 +363,8 @@ fun DevicesScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,
     LaunchedEffect(Unit) { visit.appeared(s.allowsDebtShower,s.debtShowerTurnOffUnstored); rowShown=visit.shows(s.debtShowerTurnOffUnstored) }
     LaunchedEffect(s.allowsDebtShower,s.debtShowerTurnOffUnstored) { visit.changed(s.allowsDebtShower); rowShown=visit.shows(s.debtShowerTurnOffUnstored) }
     Page(padding,spacing=0.dp,top=20.dp) {
-        FormLabel("账号与设备")
+        themeStore?.let { ThemeSelectorCard(s, it, onNotice) }
+        Spacer(Modifier.height(17.dp));FormLabel("账号与设备")
         Surface(shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surface){Column {
             val autoStatus=s.schoolAccount?.autoLogin(System.currentTimeMillis())
             val autoRefused=autoStatus==SchoolAccount.AutoLogin.PAUSED_REFUSED
@@ -601,23 +622,133 @@ private fun AutomaticPowerContent(s:CampusUiState,choose:(CampusPowerCandidate)-
 }
 
 @Composable
-fun PowerSetupScreen(s:CampusUiState,padding:PaddingValues,vm:CampusViewModel,navigate:(String)->Unit) = Page(padding) {
+fun PowerSetupScreen(
+    s:CampusUiState,
+    padding:PaddingValues,
+    vm:CampusViewModel,
+    navigate:(String)->Unit,
+    onScanBle:()->Unit={},
+    onReadBle:(BleCandidate)->Unit={},
+    onRefreshBle:()->Unit={}
+) = Page(padding) {
     var search by rememberSaveable { mutableStateOf("") }
+    var selectedMode by rememberSaveable(s.campus.buildingId) {
+        mutableStateOf(
+            when {
+                s.campus.isBleAmmeter -> "ble"
+                s.campus.buildingId.isNotBlank() -> "ecard"
+                else -> null
+            }
+        )
+    }
     val p=s.powerSetup; val busy="powerSetup" in s.busy || "saveMeter" in s.busy
-    AutomaticPowerContent(s,vm::choosePowerApartment){vm.matchPowerAutomatically(true)}
-    Hint("电表与热水水控分别绑定，请核对房间后保存。")
-    if(!s.campus.configured) ActionButton("先登录学校账号") { navigate("login") }
-    else {
-        OutlinedButton({ search=""; vm.loadPower() },enabled=!busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { NativeText("重新读取位置列表") }
-        if(p.path.isNotEmpty()) NativeText(p.path.joinToString(" · "){it.name},style=MaterialTheme.typography.titleSmall)
-        OutlinedTextField(search,{search=it},label={NativeText("搜索楼栋或房间")},modifier=Modifier.fillMaxWidth(),singleLine=true)
-        if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if(p.options.isNotEmpty()) Group { p.options.filter { it.name.contains(search,true) }.forEach { o ->
-            NavRow(o.name,"继续选择",Icons.Outlined.Apartment) { if(!busy) { search=""; vm.choosePower(o) } }
-        } }
-        if(p.meters.isNotEmpty()) Group { p.meters.filter { it.room.contains(search,true) }.forEach { m ->
-            NavRow(m.room,"剩余 ${m.remaining} 度 · ¥${money(m.balance)} · 点击保存",Icons.Outlined.Bolt,s.campus.meterId==m.id) { if(!busy) vm.saveMeter(m) }
-        } }
+    val bleBusy="powerScan" in s.busy || "power" in s.busy
+    val expectedBleName=remember(s.campus.portalDormAddress) {
+        AmmeterProtocol.expectedBleMeterName(s.campus.portalDormAddress)
+    }
+
+    LaunchedEffect(selectedMode,s.campus.configured) {
+        if(selectedMode=="ecard" && s.campus.configured && p.options.isEmpty() && p.meters.isEmpty() && !busy) {
+            vm.loadPower()
+        }
+    }
+
+    when(selectedMode) {
+        null -> {
+            Group {
+                NativeText("选择电表类型",style=MaterialTheme.typography.titleMedium)
+                Hint("宿舍电表与热水水控分别绑定，请先选择你所在宿舍使用的电表类型：")
+                NavRow(
+                    "一卡通在线电表",
+                    "联网匹配或手动选择楼栋与房间，可后台同步电量与余额",
+                    Icons.Outlined.Apartment,
+                    s.campus.buildingId.isNotBlank() && !s.campus.isBleAmmeter
+                ) {
+                    search = ""
+                    selectedMode = "ecard"
+                }
+                NavRow(
+                    "乐校通蓝牙电表",
+                    "近距离蓝牙直连读取余额与表计读数，无需在线目录",
+                    Icons.Outlined.Bolt,
+                    s.campus.isBleAmmeter
+                ) {
+                    selectedMode = "ble"
+                }
+            }
+        }
+        "ble" -> {
+            Group {
+                Row(verticalAlignment=Alignment.CenterVertically) {
+                    NativeText("乐校通蓝牙电表",style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
+                    PlainAction("切换类型") { selectedMode = null }
+                }
+                Hint(buildString {
+                    append("无需联网和校园网在线目录，靠近宿舍电表即可直连读取。")
+                    if(expectedBleName!=null) append(" 根据宿舍推测表号：$expectedBleName。")
+                })
+                if(s.campus.isBleAmmeter) {
+                    val label=s.campus.bleMeterName.ifBlank { s.cache.power?.room ?: "已绑定蓝牙电表" }
+                    val bal=s.cache.power?.balance?.let { "余额 ¥${money(it)}" } ?: "尚未读取"
+                    val kwh=s.cache.power?.remaining?.let { " · 表计读数 $it 度" } ?: ""
+                    NativeText("当前绑定：$label（$bal$kwh）",style=MaterialTheme.typography.bodyMedium,fontWeight=FontWeight.Medium)
+                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onRefreshBle,enabled=!bleBusy && !busy,modifier=Modifier.weight(1f).heightIn(min=48.dp)) {
+                            NativeText(if("power" in s.busy) "读取中…" else "立即蓝牙查电")
+                        }
+                        TextButton({ vm.unbindBleAmmeter() },enabled=!bleBusy && !busy,modifier=Modifier.heightIn(min=48.dp)) {
+                            NativeText("解绑")
+                        }
+                    }
+                }
+                ActionButton(
+                    if("powerScan" in s.busy) "正在扫描附近电表…" else "扫描附近蓝牙电表",
+                    enabled=!bleBusy && !busy,
+                    busy="powerScan" in s.busy,
+                    onClick=onScanBle
+                )
+                if("power" in s.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                s.powerError?.let { Hint(it,true) }
+                if(p.bleCandidates.isNotEmpty()) {
+                    Hint("点击下方扫描到的电表，将连接并读取实时余额：")
+                    p.bleCandidates.forEach { cand ->
+                        val isExpected = expectedBleName != null && cand.name.equals(expectedBleName, ignoreCase = true)
+                        val isBound = s.campus.isBleAmmeter && s.campus.meterId.equals(cand.address, ignoreCase = true)
+                        val tag = buildList {
+                            if(isExpected) add("匹配本寝")
+                            if(isBound) add("已绑定")
+                            add("${cand.rssi} dBm")
+                        }.joinToString(" · ")
+                        NavRow(cand.name, "$tag · ${cand.address}", Icons.Outlined.Bolt, isBound) {
+                            if(!bleBusy && !busy) onReadBle(cand)
+                        }
+                    }
+                }
+            }
+        }
+        else -> {
+            Group {
+                Row(verticalAlignment=Alignment.CenterVertically) {
+                    NativeText("一卡通在线电表",style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
+                    PlainAction("切换类型") { selectedMode = null }
+                }
+                Hint("从学校一卡通目录选择楼栋与房间，可在后台自动同步余额与电量。")
+            }
+            AutomaticPowerContent(s,vm::choosePowerApartment){vm.matchPowerAutomatically(true)}
+            if(!s.campus.configured) ActionButton("先登录学校账号") { navigate("login") }
+            else {
+                OutlinedButton({ search=""; vm.loadPower() },enabled=!busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { NativeText("重新读取位置列表") }
+                if(p.path.isNotEmpty()) NativeText(p.path.joinToString(" · "){it.name},style=MaterialTheme.typography.titleSmall)
+                OutlinedTextField(search,{search=it},label={NativeText("搜索楼栋或房间")},modifier=Modifier.fillMaxWidth(),singleLine=true)
+                if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if(p.options.isNotEmpty()) Group { p.options.filter { it.name.contains(search,true) }.forEach { o ->
+                    NavRow(o.name,"继续选择",Icons.Outlined.Apartment) { if(!busy) { search=""; vm.choosePower(o) } }
+                } }
+                if(p.meters.isNotEmpty()) Group { p.meters.filter { it.room.contains(search,true) }.forEach { m ->
+                    NavRow(m.room,"剩余 ${m.remaining} 度 · ¥${money(m.balance)} · 点击保存",Icons.Outlined.Bolt,s.campus.meterId==m.id) { if(!busy) vm.saveMeter(m) }
+                } }
+            }
+        }
     }
 }
 
@@ -844,5 +975,49 @@ fun WasherSetupScreen(s:CampusUiState,padding:PaddingValues,actions:LaundryActio
         NativeText("也可以粘贴二维码链接",style=MaterialTheme.typography.bodyMedium)
         OutlinedTextField(qr,{qr=it},label={NativeText("U净机身二维码链接")},modifier=Modifier.fillMaxWidth(),minLines=2)
         ActionButton("读取并保存",enabled=!busy && qr.isNotBlank()){actions.read(qr)}
+    }
+}
+
+
+@Composable
+fun ThemeSelectorCard(s: CampusUiState, themeStore: ThemeStore, onBlocked: (String) -> Unit) {
+    val current by themeStore.theme.collectAsState()
+    val lock = ThemeLock.evaluate(s.waterSession, s.checkout)
+    Group {
+        NativeText("主题外观", style = MaterialTheme.typography.titleMedium)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            AppTheme.entries.forEach { option ->
+                val selected = option == current
+                val swatch = if (option == AppTheme.WARM) Color(0xFFF2600C) else Color(0xFF185ECC)
+                val borderColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable {
+                            if (!themeStore.setTheme(option, lock)) {
+                                lock?.let { onBlocked(it.reason) }
+                            }
+                        },
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                    border = androidx.compose.foundation.BorderStroke(if (selected) 1.5.dp else 0.5.dp, borderColor)
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(Modifier.size(12.dp).background(swatch, androidx.compose.foundation.shape.CircleShape))
+                            NativeText(
+                                option.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (lock != null && !selected) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        NativeText(option.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+        if (lock != null) {
+            Hint(lock.reason)
+        }
     }
 }
