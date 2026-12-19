@@ -2,6 +2,7 @@ package com.beamjason.xiaorichang.ble
 
 import com.beamjason.xiaorichang.core.WaterProtocol
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
@@ -43,7 +44,7 @@ internal suspend fun resolveWaterIdentity(
             keepConnected=true
             return VerifiedWaterTarget(address,frame)
         } catch(e:RememberedWaterControllerBusy) {throw e}
-          catch(e:CancellationException) {throw e}
+          catch(e:CancellationException) {if(e is TimeoutCancellationException)return null else throw e}
           catch(_:Exception) {return null}
         finally {if(!keepConnected)disconnect()}
     }
