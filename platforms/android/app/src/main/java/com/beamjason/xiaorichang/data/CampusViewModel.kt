@@ -4,8 +4,11 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.beamjason.xiaorichang.ble.*
+import com.beamjason.xiaorichang.core.AmmeterProtocol
 import com.beamjason.xiaorichang.net.*
 import com.beamjason.xiaorichang.security.SecureStore
+import com.beamjason.xiaorichang.widget.CampusAppWidgetProvider
+import com.beamjason.xiaorichang.widget.CampusWidgetReader
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,7 +20,13 @@ data class DormSetup(val identity:DormIdentity?=null,val levels:List<List<Option
     val machines:List<DormWater> = emptyList(),val selected:DormWater?=null,val candidates:List<BleCandidate> = emptyList(),val verifiedAddress:String?=null,
     val readIdentities:Map<String,String> = emptyMap(),val checkingAddress:String?=null,val checkingIndex:Int=0,val suggestedPower:CampusPowerSuggestion?=null,val autoMatched:Boolean=false,
     val matchingPower:Boolean=false,val serviceEnabled:Boolean?=null)
-data class PowerSetup(val options:List<Option> = emptyList(),val path:List<Option> = emptyList(),val meters:List<PowerMeter> = emptyList())
+data class PowerSetup(
+    val options:List<Option> = emptyList(),
+    val path:List<Option> = emptyList(),
+    val meters:List<PowerMeter> = emptyList(),
+    val bleCandidates:List<BleCandidate> = emptyList(),
+    val bleSelectedAddress:String? = null
+)
 data class CardRecordsUiState(
     val loading: Boolean = false,
     val loadingMore: Boolean = false,
@@ -32,7 +41,7 @@ data class CardRecordsUiState(
 )
 data class CampusUiState(val campus:CampusConfig=CampusConfig(),val water:WaterSettings=WaterSettings(),val account:UjingAccount?=null,
     val washers:List<SavedWasher> = emptyList(),val selectedWasher:String?=null,val washer:WasherSnapshot?=null,val cache:BalanceCache=BalanceCache(),
-    val cardError:String?=null,val powerError:String?=null,val washerError:String?=null,val waterSession:ShowerSession?=null,
+    val cardError:String?=null,val powerError:String?=null,val washerError:String?=null,val waterError:String?=null,val waterSession:ShowerSession?=null,
     val checkout:CheckoutRecord?=null,val busy:Set<String> = emptySet(),val message:String?=null,val storageIssue:Boolean=false,
     val dormSetup:DormSetup=DormSetup(),val powerSetup:PowerSetup=PowerSetup(),val webSession:CampusWebSession?=null,
     val matchingPower:Boolean=false,val powerChoices:List<CampusPowerCandidate> = emptyList(),val powerMatchIssue:String?=null,
@@ -52,10 +61,12 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
     private val powerDirectory:suspend (CampusConfig,PortalDormAddress)->CampusPowerResolution = {c,a->CampusClient().resolvePower(c,a)},
     private val powerMeterReader:suspend (CampusConfig,String)->List<PowerMeter> = {c,b->CampusClient().powerMeters(c,b)},
     suppliedWaterTransport:WaterTransport? = null,
-    private val campusApi:CampusClient = CampusClient()):AndroidViewModel(application) {
+    private val campusApi:CampusClient = CampusClient(),
+    suppliedAmmeterTransport:AmmeterTransport? = null):AndroidViewModel(application) {
     private val secure=SecureStore(application)
     private val laundryApi=UjingClient()
     private val transport=suppliedWaterTransport ?: BleWaterTransport(application)
+    private val ammeterTransport=suppliedAmmeterTransport ?: BleAmmeterTransport(application)
     private val waterController=WaterController(application,transport)
     private val debtOverride=ShowerStartOverrideController(SecureShowerOverrideStore(secure))
     private val sessionRenewer=SchoolSessionRenewer(SecureCredentialStore(secure), campusClient = campusApi)
@@ -161,8 +172,15 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         _state.update { it.copy(busy=it.busy+key,message=null) }
         viewModelScope.launch {
             try { block() }
-            catch(e:CancellationException) { throw e }
-            catch(e:Exception) { _state.update { it.copy(message=message(e)) } }
+            catch(e:CancellationException) {
+                if(e !is TimeoutCancellationException) throw e
+                val msg="操作超时，请靠近设备或检查网络后重试"
+                _state.update { it.copy(message=msg,waterError=if(key=="water") msg else it.waterError) }
+            }
+            catch(e:Exception) {
+                val msg=message(e)
+                _state.update { it.copy(message=msg,waterError=if(key=="water") msg else it.waterError) }
+            }
             finally { _state.update { it.copy(busy=it.busy-key,waterSession=waterController.session,checkout=checkoutController?.record,
                 storageIssue=it.storageIssue || waterController.blocked || checkoutController?.blocked==true) } }
         }
@@ -182,7 +200,8 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
             dorm=fresh.dorm.ifBlank { current.campus.dorm },
             buildingId=fresh.buildingId.ifBlank { current.campus.buildingId },
             meterId=fresh.meterId.ifBlank { current.campus.meterId },
-            portalDormAddress=fresh.portalDormAddress.ifBlank { current.campus.portalDormAddress }
+            portalDormAddress=fresh.portalDormAddress.ifBlank { current.campus.portalDormAddress },
+            bleMeterName=fresh.bleMeterName.ifBlank { current.campus.bleMeterName }
         )
         val cache=current.cache.copy(owner=merged.owner,cardOwner=merged.cardOwner)
         saveSettings(merged,current.water)
@@ -205,6 +224,8 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                     throw outcome.error
                 }
                 RenewOutcome.NeedsLogin -> {
+                    CampusWidgetReader.markSessionExpired(getApplication(), true)
+                    CampusAppWidgetProvider.requestUpdate(getApplication())
                     _state.update { it.copy(schoolAccount=sessionRenewer.savedAccount()) }
                     throw e
                 }
@@ -221,27 +242,35 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                 val (used,value)=withAutoRenew(c) { campusApi.balance(it) }
                 val live=_state.value.campus
                 if(!live.sameCardSession(used) && !live.sameAccountAs(used)) return@action
-                val next=_state.value.cache.copy(owner=live.owner,card=value,cardAt=System.currentTimeMillis(),cardOwner=live.cardOwner); write("campus.balance-cache",next.json())
+                val next=_state.value.cache.copy(owner=live.owner,card=value,cardAt=System.currentTimeMillis(),cardOwner=live.cardOwner); write("campus.balance-cache",next.json()); CampusWidgetReader.markSessionExpired(getApplication(), false); CampusAppWidgetProvider.requestUpdate(getApplication())
                 _state.update { it.copy(cache=next,cardError=null,schoolAccount=sessionRenewer.savedAccount()) }
                 balanceRefresh.succeeded("card:${live.cardOwner}")
             } catch(e:Exception) {
                 if(e is CancellationException) throw e
+                if(e !is CampusSessionExpiredException) {
+                    CampusWidgetReader.markSyncFailed(getApplication(), true)
+                    CampusAppWidgetProvider.requestUpdate(getApplication())
+                }
                 val live=_state.value.campus
                 if(live.sameCardSession(c) || (c.cardUnionId.isNotBlank() && live.cardUnionId==c.cardUnionId)) {
                     _state.update { it.copy(cardError=message(e),schoolAccount=sessionRenewer.savedAccount()) }
                 }
             }
         }
-        if(c.buildingId.isNotBlank() && balanceRefresh.due(powerKey,force)) action("power") {
+        if(c.buildingId.isNotBlank() && !c.isBleAmmeter && balanceRefresh.due(powerKey,force)) action("power") {
             try {
                 val (used,value)=withAutoRenew(c) { campusApi.electricity(it) }
                 val live=_state.value.campus
                 if(!live.sameAccountAs(used) || live.buildingId!=used.buildingId || live.meterId!=used.meterId) return@action
-                val next=_state.value.cache.copy(owner=live.owner,power=value,powerAt=System.currentTimeMillis()); write("campus.balance-cache",next.json())
+                val next=_state.value.cache.copy(owner=live.owner,power=value,powerAt=System.currentTimeMillis()); write("campus.balance-cache",next.json()); CampusWidgetReader.markSessionExpired(getApplication(), false); CampusAppWidgetProvider.requestUpdate(getApplication())
                 _state.update { it.copy(cache=next,powerError=null,schoolAccount=sessionRenewer.savedAccount()) }
                 balanceRefresh.succeeded("power:${live.owner}:${live.buildingId}:${live.meterId}")
             } catch(e:Exception) {
                 if(e is CancellationException) throw e
+                if(e !is CampusSessionExpiredException) {
+                    CampusWidgetReader.markSyncFailed(getApplication(), true)
+                    CampusAppWidgetProvider.requestUpdate(getApplication())
+                }
                 val live=_state.value.campus
                 if(live==c || (c.cardUnionId.isNotBlank() && live.cardUnionId==c.cardUnionId && live.buildingId==c.buildingId && live.meterId==c.meterId)) {
                     _state.update { it.copy(powerError=message(e),schoolAccount=sessionRenewer.savedAccount()) }
@@ -311,7 +340,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
             (old.cardUnionId.isNotBlank() && c.cardUnionId.isNotBlank() && old.cardUnionId==c.cardUnionId) ||
                 (old.syscustid==c.syscustid)
             )
-        val next=if(!moved && samePerson) own.copy(dorm=old.dorm.ifBlank{own.dorm},buildingId=old.buildingId,meterId=old.meterId,portalDormAddress=c.portalDormAddress.ifBlank{old.portalDormAddress}) else own
+        val next=if(!moved && samePerson) own.copy(dorm=old.dorm.ifBlank{own.dorm},buildingId=old.buildingId,meterId=old.meterId,portalDormAddress=c.portalDormAddress.ifBlank{old.portalDormAddress},bleMeterName=old.bleMeterName) else own
         val changed=!samePerson
         val water=if((changed || moved) && _state.value.water.access!=null) WaterSettings() else if(changed || moved) _state.value.water.copy(studentId="",schoolId="",machineId="",address=null,room="") else _state.value.water
         saveSettings(next,water)
@@ -322,6 +351,8 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                 if(moved) card.copy(power=null,powerAt=0) else card
             },cardError=null,powerError=null,webSession=null,dormSetup=DormSetup(),message="学校账号已保存") }
         attempts.clear();balanceRefresh.clear()
+        CampusWidgetReader.markSessionExpired(getApplication(), false)
+        CampusAppWidgetProvider.requestUpdate(getApplication())
         return next
     }
     private suspend fun finishCampusLogin(next:CampusConfig,onSaved:(CampusConfig)->Unit) {
@@ -402,7 +433,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
             try {
                 val result=withTimeout(60_000){powerDirectory(c,address)}
                 if(!scope.accepts(_state.value.campus))return@launch
-                _state.update{it.copy(matchingPower=false,powerChoices=result.choices,powerMatchIssue=if(result.suggestion==null && result.choices.isEmpty())"未找到唯一电表，可手动选择位置或稍后重试。" else null)}
+                _state.update{it.copy(matchingPower=false,powerChoices=result.choices,powerMatchIssue=if(result.suggestion==null && result.choices.isEmpty())"未找到一卡通电表，可手动选择位置；若宿舍使用独立蓝牙电表，请在绑定页切换为「乐校通蓝牙电表」。" else null)}
                 result.suggestion?.let{applyAutomaticPower(it,scope)}
             } catch(e:Exception) {
                 if(e is CancellationException && e !is TimeoutCancellationException)throw e
@@ -435,6 +466,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         // The meter is derived from this cache. Commit the cache first so a
         // failed write cannot leave a hidden meter binding in saved settings.
         write("campus.balance-cache",cache.json());saveSettings(c,s.water)
+        CampusAppWidgetProvider.requestUpdate(getApplication())
         powerScope=null
         _state.update{it.copy(campus=c,cache=cache,matchingPower=false,powerChoices=emptyList(),powerMatchIssue=null,powerError=null)}
     }
@@ -496,7 +528,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                         if(frame.contentEquals(byteArrayOf(0xA5.toByte()))) { sawBusy=true; null }
                         else com.beamjason.xiaorichang.core.WaterProtocol.identity(frame)
                     }
-                } catch(e:CancellationException){throw e}
+                } catch(e:CancellationException){if(e !is TimeoutCancellationException)throw e;null}
                   catch(_:Exception){null}
                 finally {transport.disconnect()}
                 check(stillCurrent()){ "宿舍已变化，请重新扫描" }
@@ -564,15 +596,143 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         val (used2,meters)=if(children.isEmpty()) withAutoRenew(used) { campusApi.powerMeters(it,option.id) } else used to emptyList()
         check(_state.value.campus==used2 || _state.value.campus.sameAccountAs(used2)) { "账号已变化，请重新读取" }
         _state.update { it.copy(powerSetup=PowerSetup(children,s.powerSetup.path+option,meters)) }
-        require(children.isNotEmpty() || meters.isNotEmpty()) { "此位置未返回电表，请重新选择" }
+        require(children.isNotEmpty() || meters.isNotEmpty()) { "此位置未返回一卡通电表，请重新选择位置；若宿舍使用独立蓝牙电表，可切换为乐校通蓝牙模式" }
     }
     fun saveMeter(m:PowerMeter) = action("saveMeter") {
         val s=_state.value; require(m in s.powerSetup.meters); val building=s.powerSetup.path.lastOrNull()?.id ?: error("位置未确认")
         cancelPowerMatching()
-        val c=s.campus.copy(buildingId=building,meterId=m.id); saveSettings(c,s.water)
+        val c=s.campus.copy(buildingId=building,meterId=m.id,bleMeterName=""); saveSettings(c,s.water)
         _state.update {it.copy(campus=c)}
         val cache=s.cache.copy(power=m,powerAt=System.currentTimeMillis()); write("campus.balance-cache",cache.json())
+        CampusWidgetReader.markSessionExpired(getApplication(), false)
+        CampusAppWidgetProvider.requestUpdate(getApplication())
         _state.update { it.copy(campus=c,cache=cache,powerError=null,message="宿舍电表已绑定") }
+    }
+    fun scanBleAmmeters() = action("powerScan") {
+        val c=_state.value.campus
+        val expectedName=AmmeterProtocol.expectedBleMeterName(c.portalDormAddress)
+            ?: c.bleMeterName.takeIf(String::isNotBlank)
+        val hintAddress=c.meterId.takeIf { c.isBleAmmeter && it.isNotBlank() }
+        val scanned=ammeterTransport.scanAmmeters(expectedName,hintAddress)
+            .ifEmpty { ammeterTransport.scanAmmeters(expectedName,hintAddress) }
+        _state.update { it.copy(powerSetup=it.powerSetup.copy(bleCandidates=scanned)) }
+        if(scanned.isEmpty()) {
+            val hint=expectedName?.let { "（$it）" } ?: ""
+            notice("未扫描到附近的蓝牙电表$hint，请靠近电表后重试")
+        } else {
+            notice("已扫描到 ${scanned.size} 个蓝牙电表，点击即可读取并绑定")
+        }
+    }
+    fun bindAndReadBleAmmeter(candidate:BleCandidate) = action("power") {
+        val normalized=normalizeBluetoothAddress(candidate.address) ?: error("无效电表蓝牙地址")
+        val reading=try {
+            ammeterTransport.readMeter(normalized)
+        } catch(e:Exception) {
+            if(e is CancellationException && e !is TimeoutCancellationException) throw e
+            _state.update { it.copy(powerError=message(e)) }
+            throw e
+        }
+        val before=_state.value
+        val meterName=candidate.name.takeIf { it.isNotBlank() && it != "蓝牙电表" }
+            ?: AmmeterProtocol.expectedBleMeterName(before.campus.portalDormAddress)
+            ?: before.campus.bleMeterName.ifBlank { "蓝牙电表" }
+        val meter=PowerMeter(
+            id=normalized,
+            room=meterName,
+            remaining=reading.totalKwh,
+            balance=reading.balanceYuan,
+            yesterday=null,
+            meterAt=reading.userNo
+        )
+        cancelPowerMatching()
+        val nextCampus=before.campus.copy(
+            buildingId=AmmeterProtocol.BLE_BUILDING_ID,
+            meterId=normalized,
+            bleMeterName=meterName
+        )
+        val nextCache=before.cache.copy(owner=nextCampus.owner,power=meter,powerAt=System.currentTimeMillis())
+        write("campus.balance-cache",nextCache.json())
+        saveSettings(nextCampus,before.water)
+        CampusWidgetReader.markSyncFailed(getApplication(), false)
+        CampusWidgetReader.markSessionExpired(getApplication(), false)
+        CampusAppWidgetProvider.requestUpdate(getApplication())
+        _state.update {
+            it.copy(
+                campus=nextCampus,
+                cache=nextCache,
+                powerError=null,
+                powerSetup=it.powerSetup.copy(bleSelectedAddress=normalized),
+                message="蓝牙电表读取成功：$meterName · 余额 ¥${reading.balanceYuan}"
+            )
+        }
+    }
+    fun refreshBleAmmeter() = action("power") {
+        val c=_state.value.campus
+        check(c.isBleAmmeter) { "当前未绑定蓝牙电表" }
+        val meterName=c.bleMeterName.ifBlank {
+            AmmeterProtocol.expectedBleMeterName(c.portalDormAddress).orEmpty()
+        }
+        var targetAddress=normalizeBluetoothAddress(c.meterId)
+        val reading=try {
+            if(targetAddress!=null) {
+                try {
+                    ammeterTransport.readMeter(targetAddress)
+                } catch(firstError:Exception) {
+                    if(firstError is CancellationException && firstError !is TimeoutCancellationException) throw firstError
+                    val rescanned=ammeterTransport.scanAmmeters(meterName.ifBlank { null }, targetAddress)
+                    val fallback=rescanned.firstOrNull()?.let { normalizeBluetoothAddress(it.address) }
+                    if(fallback!=null && fallback!=targetAddress) {
+                        targetAddress=fallback
+                        ammeterTransport.readMeter(fallback)
+                    } else throw firstError
+                }
+            } else {
+                val scanned=ammeterTransport.scanAmmeters(meterName.ifBlank { null }, null)
+                val chosen=scanned.firstOrNull() ?: error("未扫描到绑定的蓝牙电表，请靠近宿舍后重试")
+                targetAddress=normalizeBluetoothAddress(chosen.address) ?: error("无效电表蓝牙地址")
+                ammeterTransport.readMeter(targetAddress!!)
+            }
+        } catch(e:Exception) {
+            if(e is CancellationException && e !is TimeoutCancellationException) throw e
+            _state.update { it.copy(powerError=message(e)) }
+            throw e
+        }
+        val live=_state.value
+        if(!live.campus.isBleAmmeter) return@action
+        val resolvedName=meterName.ifBlank { live.cache.power?.room ?: "蓝牙电表" }
+        val resolvedId=targetAddress ?: live.campus.meterId
+        val nextCampus=live.campus.copy(meterId=resolvedId,bleMeterName=resolvedName)
+        val nextMeter=PowerMeter(
+            id=resolvedId,
+            room=resolvedName,
+            remaining=reading.totalKwh,
+            balance=reading.balanceYuan,
+            yesterday=null,
+            meterAt=reading.userNo
+        )
+        val nextCache=live.cache.copy(owner=nextCampus.owner,power=nextMeter,powerAt=System.currentTimeMillis())
+        write("campus.balance-cache",nextCache.json())
+        if(nextCampus!=live.campus) saveSettings(nextCampus,live.water)
+        CampusWidgetReader.markSyncFailed(getApplication(), false)
+        CampusWidgetReader.markSessionExpired(getApplication(), false)
+        CampusAppWidgetProvider.requestUpdate(getApplication())
+        _state.update {
+            it.copy(
+                campus=nextCampus,
+                cache=nextCache,
+                powerError=null,
+                message="蓝牙电表已更新：¥${reading.balanceYuan}（表计读数 ${reading.totalKwh}）"
+            )
+        }
+    }
+    fun unbindBleAmmeter() = action("saveMeter") {
+        val s=_state.value
+        val nextCampus=s.campus.copy(buildingId="",meterId="",bleMeterName="")
+        val nextCache=s.cache.copy(power=null,powerAt=0)
+        write("campus.balance-cache",nextCache.json())
+        saveSettings(nextCampus,s.water)
+        CampusAppWidgetProvider.requestUpdate(getApplication())
+        _state.update { it.copy(campus=nextCampus,cache=nextCache,powerError=null,message="已解除蓝牙电表绑定") }
     }
     fun prepareRecharge() = action("recharge") {
         _state.update { it.copy(webSession=null) }; val c=_state.value.campus
@@ -595,7 +755,10 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
             val next=water.copy(address=verified.address)
             saveSettings(current.campus,next)
             _state.update{it.copy(water=next,waterInspection="已找到本宿舍水控，编号已核对。")}
-        } catch(e:CancellationException){throw e}
+        } catch(e:CancellationException){
+            if(e !is TimeoutCancellationException)throw e
+            _state.update{it.copy(waterInspection="核对水控超时，请靠近设备后重试")};throw e
+        }
           catch(e:Exception){_state.update{it.copy(waterInspection=message(e))};throw e}
         finally {transport.disconnect()}
     }
@@ -610,6 +773,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         return stored
     }
     fun operateWater(finish:Boolean) = action("water") {
+        _state.update { it.copy(waterError=null) }
         transactionAllowed(); check(!_state.value.busy.contains("verify"))
         if(!finish && _state.value.water.access!=null)ensureWaterAccess(_state.value.campus)
         val w=_state.value.water; require(w.configured) { "请先选择宿舍和水控" }
@@ -626,7 +790,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
     private suspend fun verifyShowerBalance(c:CampusConfig) {
         require(c.configured) { "请先登录学校账号，核对校园卡余额" }
         val (used,read)=try { withAutoRenew(c) { campusApi.showerBalanceRead(it) } }
-            catch(e:CancellationException){throw e}
+            catch(e:CancellationException){if(e !is TimeoutCancellationException)throw e;error("核验校园卡余额超时，请检查网络后重试")}
             catch(e:Exception){
                 val detail=e.message?.takeIf { it.contains("重新登录") || it.contains("校园卡") }
                 error(detail ?: "暂时无法核验校园卡余额，请检查网络或重新登录后再开始洗澡")
@@ -635,7 +799,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         val updatedCampus=applyVerifiedShowerCustId(current,used,read.freshCustId)
         val next=_state.value.cache.copy(card=read.balance,cardAt=System.currentTimeMillis(),cardOwner=updatedCampus.cardOwner)
         if(updatedCampus!=current) saveSettings(updatedCampus,_state.value.water)
-        write("campus.balance-cache",next.json())
+        write("campus.balance-cache",next.json()); CampusWidgetReader.markSessionExpired(getApplication(), false); CampusAppWidgetProvider.requestUpdate(getApplication())
         _state.update { it.copy(campus=updatedCampus,cache=next,cardError=null,schoolAccount=sessionRenewer.savedAccount()) }
         ShowerBalanceGate.requirePositive(read.balance)
     }
