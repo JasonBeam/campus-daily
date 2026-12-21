@@ -40,6 +40,7 @@ enum class CloudWaterStatus(val label: String) {
     UNKNOWN("状态异常");
 
     val isUsing: Boolean get() = this == BUSY
+    val isConfirmed: Boolean get() = this == FREE || this == BUSY
 }
 
 sealed interface CloudWaterBilling {
@@ -462,6 +463,22 @@ open class CloudWaterClient(
                 CloudWaterCheckResult(gateway, cleanCode, "", CloudWaterStatus.FREE)
             }
         }
+    }
+
+    internal suspend fun operateWithSessionRecovery(
+        c: CampusConfig,
+        gateway: CloudWaterGateway,
+        deviceCode: String,
+        close: Boolean,
+        onProgress: (String) -> Unit,
+        renew: suspend (CampusSessionExpiredException) -> CampusConfig
+    ): CloudWaterCheckResult = try {
+        if (close) closeWater(c, gateway, deviceCode, onProgress)
+        else openWater(c, gateway, deviceCode, onProgress)
+    } catch (expired: CampusSessionExpiredException) {
+        // The gateway may have accepted the command before the session expired.
+        onProgress("校园会话已过期，正在核对水表状态…")
+        checkStatus(renew(expired), gateway, deviceCode)
     }
 
     private suspend fun deepCheckDevPlat(c: CampusConfig, deviceId: String): CloudWaterCheckResult {

@@ -176,7 +176,7 @@ fun HomeScreen(
                     s.water.room.ifBlank { s.campus.dorm }
                 }
                 val waterStatus = if(s.water.isCloudWater) {
-                    when(s.cloudWater.status) {
+                    if(s.cloudWater.statusUnconfirmed) "待核对" else when(s.cloudWater.status) {
                         CloudWaterStatus.BUSY -> "正在洗澡"
                         CloudWaterStatus.FREE -> "可开水"
                         CloudWaterStatus.OFFLINE -> "水表离线"
@@ -346,20 +346,22 @@ private fun CloudWaterScreenContent(
 ) {
     val cw = s.cloudWater
     val busy = "cloudWater" in s.busy
-    val isUsing = cw.status?.isUsing == true
+    val pending = s.cloudWater.statusUnconfirmed
+    val isUsing = !pending && cw.status?.isUsing == true
     val billing = cw.billing
     val billingProblem = when (billing) {
         is CloudWaterBilling.WeChatAutoDebit -> !billing.ready
         is CloudWaterBilling.CampusBalance -> !billing.sufficient
         null -> false
     }
-    val hasProblem = billingProblem || cw.status == CloudWaterStatus.OFFLINE || cw.status == CloudWaterStatus.DEVICE_BUSY || cw.error != null
+    val hasProblem = pending || billingProblem || cw.status == CloudWaterStatus.OFFLINE || cw.status == CloudWaterStatus.DEVICE_BUSY || cw.error != null
     val tokens = LocalCampusTokens.current
     var expanded by rememberSaveable { mutableStateOf(false) }
     var manualCode by rememberSaveable { mutableStateOf("") }
 
     val headline = when {
         busy -> cw.progress ?: "正在联系水表…"
+        pending -> "用水状态待核对"
         isUsing -> "正在洗澡"
         cw.status == CloudWaterStatus.OFFLINE -> "水表离线"
         cw.status == CloudWaterStatus.DEVICE_BUSY -> "水表有人在用"
@@ -367,6 +369,7 @@ private fun CloudWaterScreenContent(
     }
     val subtitle = when {
         busy -> "正在与学校水控通信，稍等一下。"
+        pending -> "请刷新水表状态，并核对现场是否仍在出水。"
         isUsing -> "水表已出水。洗完点「结束用水」，费用会自动结算。"
         cw.status == CloudWaterStatus.OFFLINE -> "水表目前离线，点下面刷新看看，或检查宿舍水表供电。"
         cw.status == CloudWaterStatus.DEVICE_BUSY -> "水表正有人在用，等它空了再刷新试试。"
@@ -448,10 +451,10 @@ private fun CloudWaterScreenContent(
                     if (cw.lastCheckedAt > 0) Hint("上次核对 ${clockSeconds(cw.lastCheckedAt)}")
                     HorizontalDivider()
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedButton(onScan, enabled = !busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                        OutlinedButton(onScan, enabled = !busy && !pending, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
                             NativeText("扫码换绑")
                         }
-                        OutlinedButton(onPickPhoto, enabled = !busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                        OutlinedButton(onPickPhoto, enabled = !busy && !pending, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
                             NativeText("相册选图")
                         }
                     }
@@ -465,16 +468,16 @@ private fun CloudWaterScreenContent(
                     if (manualCode.isNotBlank()) {
                         OutlinedButton(
                             onClick = { val trimmed = manualCode.trim(); if (trimmed.isNotBlank()) { onBind(trimmed); manualCode = "" } },
-                            enabled = !busy,
+                            enabled = !busy && !pending,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                         ) {
                             NativeText("查询并绑定")
                         }
                     }
-                    TextButton(onSync, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                    TextButton(onSync, enabled = !busy && !pending, modifier = Modifier.fillMaxWidth()) {
                         NativeText("同步学校已绑定的水表")
                     }
-                    TextButton(onClear, enabled = !busy && !isUsing, modifier = Modifier.fillMaxWidth()) {
+                    TextButton(onClear, enabled = !busy && !pending && !isUsing, modifier = Modifier.fillMaxWidth()) {
                         NativeText("切换热水类型")
                     }
                 }
@@ -488,20 +491,31 @@ private fun CloudWaterScreenContent(
         ) {
             cw.error?.let { Hint(it, error = true) }
             ActionButton(
-                text = if (!s.campus.configured) "先登录学校账号" else if (isUsing) "结束用水" else "开始洗澡",
-                enabled = !s.storageIssue && !s.transactionBusy && (!billingProblem || isUsing || !s.campus.configured),
+                text = when {
+                    !s.campus.configured -> "先登录学校账号"
+                    pending -> "核对水表状态"
+                    isUsing -> "结束用水"
+                    else -> "开始洗澡"
+                },
+                enabled = !s.storageIssue && !s.transactionBusy && (pending || !billingProblem || isUsing || !s.campus.configured),
                 busy = busy,
                 aligned = true
             ) {
                 if (!s.campus.configured) navigate("login")
+                else if (pending) onRefresh()
                 else onOperate(isUsing)
             }
-            if (!isUsing && s.campus.configured) {
+            if (pending && cw.needsCampusLogin && s.campus.configured) {
+                TextButton(onClick = { navigate("login") }, enabled = !s.transactionBusy) {
+                    NativeText("重新登录学校账号")
+                }
+            }
+            if (!pending && !isUsing && s.campus.configured) {
                 TextButton(onClick = { onOperate(true) }, enabled = !s.storageIssue && !s.transactionBusy) {
                     NativeText("水表已在出水？尝试停水", style = MaterialTheme.typography.bodySmall)
                 }
             }
-            Hint(if (isUsing) "结束确认前，请稍等状态刷新。" else "无需开蓝牙，点按即可远程出水。")
+            if (!pending) Hint(if (isUsing) "结束确认前，请稍等状态刷新。" else "无需开蓝牙，点按即可远程出水。")
         }
     }
 }

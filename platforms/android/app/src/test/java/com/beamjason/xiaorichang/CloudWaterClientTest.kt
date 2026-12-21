@@ -1,5 +1,6 @@
 package com.beamjason.xiaorichang
 
+import com.beamjason.xiaorichang.data.PendingCloudWaterStatus
 import com.beamjason.xiaorichang.data.WaterSettings
 import com.beamjason.xiaorichang.net.CampusConfig
 import com.beamjason.xiaorichang.net.CampusServiceRejectedException
@@ -267,6 +268,95 @@ class CloudWaterClientTest {
     }
 
     @Test
+    fun sessionExpiryDuringGdConfirmationRenewsAndOnlyReadsStatus() = runBlocking {
+        for (close in listOf(false, true)) {
+            val command = if (close) "close" else "open"
+            val expected = if (close) CloudWaterStatus.FREE else CloudWaterStatus.BUSY
+            val calls = mutableListOf<Pair<String, String>>()
+            val client = CloudWaterClient(
+                requester = { path, body, _ ->
+                    val endpoint = path.substringAfterLast('/')
+                    val token = body.getString("acc_token")
+                    calls += endpoint to token
+                    when {
+                        endpoint == command -> JSONObject().put("code", 0)
+                        endpoint == "check" && token == sampleConfig.token -> JSONObject().put("code", -1)
+                        endpoint == "check" -> JSONObject().put("code", 0).put(
+                            "data",
+                            JSONObject().put("onlinestate", "1").put("workstate", if (close) "0" else "1")
+                        )
+                        else -> error("Unexpected endpoint: $endpoint")
+                    }
+                },
+                sleeper = {}
+            )
+
+            val result = client.operateWithSessionRecovery(
+                sampleConfig, CloudWaterGateway.GD, "GD_TEST", close, onProgress = {}
+            ) { sampleConfig.copy(token = "RENEWED_TEST") }
+
+            assertEquals(expected, result.status)
+            assertEquals(
+                listOf(command to sampleConfig.token, "check" to sampleConfig.token, "check" to "RENEWED_TEST"),
+                calls
+            )
+        }
+    }
+
+    @Test
+    fun sessionExpiryDuringDevPlatClosePollDoesNotRestartSettlement() = runBlocking {
+        val calls = mutableListOf<Pair<String, Int>>()
+        val client = CloudWaterClient(
+            requester = { path, body, _ ->
+                val endpoint = path.substringAfterLast('/')
+                val recycle = body.optInt("recycle")
+                calls += endpoint to recycle
+                when (endpoint) {
+                    "readTime" -> JSONObject().put("code", 0).put("data", JSONObject().put("searchState", 2))
+                    "close" -> if (recycle == 0) {
+                        JSONObject().put("code", 0).put("data", JSONObject().put("searchState", 1))
+                    } else {
+                        JSONObject().put("code", -1)
+                    }
+                    "getstatus" -> {
+                        assertEquals("RENEWED_TEST", body.getString("acc_token"))
+                        JSONObject().put("code", 0).put("data", 2)
+                    }
+                    else -> error("Unexpected endpoint: $endpoint")
+                }
+            },
+            sleeper = {}
+        )
+
+        val result = client.operateWithSessionRecovery(
+            sampleConfig, CloudWaterGateway.DEVPLAT, "DP_TEST", close = true, onProgress = {}
+        ) { sampleConfig.copy(token = "RENEWED_TEST") }
+
+        assertEquals(CloudWaterStatus.BUSY, result.status)
+        assertEquals(listOf("readTime" to 0, "close" to 0, "close" to 1, "getstatus" to 0), calls)
+    }
+
+    @Test
+    fun failedRenewalDoesNotReissueCommand() = runBlocking {
+        val calls = mutableListOf<String>()
+        val client = CloudWaterClient(
+            requester = { path, _, _ ->
+                calls += path.substringAfterLast('/')
+                JSONObject().put("code", -1)
+            }
+        )
+
+        try {
+            client.operateWithSessionRecovery(
+                sampleConfig, CloudWaterGateway.KBSA, "KBS_TEST", close = false, onProgress = {}
+            ) { throw it }
+            fail("Expected CampusSessionExpiredException")
+        } catch (_: CampusSessionExpiredException) {
+            assertEquals(listOf("open"), calls)
+        }
+    }
+
+    @Test
     fun sessionExpiryCodeMinusOneThrowsSessionExpiredException() = runBlocking {
         val client = CloudWaterClient(requester = { _, _, _ ->
             JSONObject().put("code", -1).put("msg", "token expired")
@@ -324,5 +414,21 @@ class CloudWaterClientTest {
         val restored = WaterSettings.read(saved.json())
         assertEquals(saved, restored)
         assertTrue(restored.isCloudWater)
+    }
+
+    @Test
+    fun pendingStatusRestoresOriginalBindingAfterSettingsRefresh() {
+        val config = sampleConfig.copy(cardUnionId = "UNION_TEST")
+        val pending = PendingCloudWaterStatus(config, CloudWaterGateway.GD, "GD_TEST")
+        val restored = PendingCloudWaterStatus.read(JSONObject(pending.json().toString()))
+        val refreshed = config.copy(token = "RENEWED_TEST", syscustid = "RENEWED_SYS")
+        val stale = WaterSettings(cloudGateway = "2", cloudDeviceCode = "OLD_TEST", cloudDeviceName = "旧表")
+
+        assertTrue(restored.belongsTo(refreshed))
+        assertFalse(restored.belongsTo(refreshed.copy(cardUnionId = "OTHER_TEST")))
+        val meter = restored.binding(stale)
+        assertEquals(CloudWaterGateway.GD, meter.cloudGatewayEnum)
+        assertEquals("GD_TEST", meter.cloudDeviceCode)
+        assertEquals("", meter.cloudDeviceName)
     }
 }
