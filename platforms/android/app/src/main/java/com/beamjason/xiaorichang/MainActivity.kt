@@ -141,23 +141,43 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
             activity.startActivity(Intent.createChooser(send,"导出机身关水原始记录"))
         } catch(_:Exception){vm.notice("原始记录暂未生成，请完成现场操作后再导出")}
     }}
-    val cameraLauncher=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { if(it)page="scanner" else vm.notice("需要相机权限才能扫描机身二维码，也可以从相册选图或粘贴二维码链接") }
+    var pendingCameraTarget by rememberSaveable { mutableStateOf("scanner") }
+    var waterScanReturn by rememberSaveable { mutableStateOf("dorm") }
+    val cameraLauncher=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if(granted) page=pendingCameraTarget
+        else vm.notice(if(pendingCameraTarget=="waterScanner") "需要相机权限才能扫描水表二维码，也可以从相册选图或手动输入编号" else "需要相机权限才能扫描机身二维码，也可以从相册选图或粘贴二维码链接")
+    }
     fun scan() {
         if(state.account==null) {page="laundryLogin";return}
+        pendingCameraTarget="scanner"
         if(ContextCompat.checkSelfPermission(activity,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED)page="scanner" else cameraLauncher.launch(Manifest.permission.CAMERA)
     }
+    fun scanCloudWater(returnTo:String) {
+        if(!state.campus.configured) {page="login";return}
+        waterScanReturn=returnTo
+        pendingCameraTarget="waterScanner"
+        if(ContextCompat.checkSelfPermission(activity,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED) page="waterScanner" else cameraLauncher.launch(Manifest.permission.CAMERA)
+    }
     var decodingWasherPhoto by remember { mutableStateOf(false) }
+    var photoScanMode by rememberSaveable { mutableStateOf("washer") }
     val washerPhotoPicker=rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if(uri==null || decodingWasherPhoto) return@rememberLauncherForActivityResult
         decodingWasherPhoto=true
+        val modeSnapshot=photoScanMode
         scope.launch {
             try {
-                when(val result=scanQrCodesFromImage(activity,uri)) {
-                    is WasherPhotoCodes.One -> {
-                        if(page=="scanner") page="laundry"
-                        vm.scanWasher(result.qr)
+                if(modeSnapshot=="water") {
+                    val qr=scanSingleQrCodeFromImage(activity,uri)
+                    if(page=="waterScanner") page=waterScanReturn
+                    vm.bindCloudWater(qr) { page="water" }
+                } else {
+                    when(val result=scanQrCodesFromImage(activity,uri)) {
+                        is WasherPhotoCodes.One -> {
+                            if(page=="scanner") page="laundry"
+                            vm.scanWasher(result.qr)
+                        }
+                        else -> vm.notice(result.message)
                     }
-                    else -> vm.notice(result.message)
                 }
             } catch(e:CancellationException) {
                 throw e
@@ -171,10 +191,22 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
     fun pickWasherPhoto() {
         if(state.account==null) {page="laundryLogin";return}
         if(decodingWasherPhoto) return
+        photoScanMode="washer"
         runCatching {
             washerPhotoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
         }.onFailure {
             vm.notice("未能打开系统相册，可以尝试扫码或粘贴二维码链接")
+        }
+    }
+    fun pickWaterPhoto(returnTo:String) {
+        if(!state.campus.configured) {page="login";return}
+        if(decodingWasherPhoto) return
+        waterScanReturn=returnTo
+        photoScanMode="water"
+        runCatching {
+            washerPhotoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }.onFailure {
+            vm.notice("未能打开系统相册，可以尝试扫码或手动输入水表编号")
         }
     }
     var platformOnlyImport by rememberSaveable {mutableStateOf(false)}
@@ -305,8 +337,9 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
     }
     LaunchedEffect(Unit) {vm.resume()}
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {scope.launch{updates.check()};vm.resume();laundryReminders.restore();mode=glassMode(activity,glassEnabled);ujingAppInstalled=isUjingAppInstalled(activity)}
-    LaunchedEffect(page,tab,state.campus.owner,state.water.hasPlatform) {
-        if(page=="dorm" && state.campus.configured && state.water.hasPlatform && state.dormSetup.levels.isEmpty())vm.loadDorm()
+    LaunchedEffect(page,tab,state.campus.owner,state.water.hasPlatform,state.water.isCloudWater,state.storageIssue) {
+        if(page=="dorm" && state.campus.configured && state.water.hasPlatform && !state.water.isCloudWater && state.dormSetup.levels.isEmpty())vm.loadDorm()
+        if(page=="water" && !state.storageIssue && state.campus.configured && state.water.isCloudWater && System.currentTimeMillis()-state.cloudWater.lastCheckedAt>5_000L)vm.refreshCloudWater(false)
         if(page=="laundry")vm.refreshWasher()
         if(tab==1 && page.isBlank() && state.campus.configured)vm.loadCardRecords(false)
         while(isActive) {
@@ -317,8 +350,9 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
         }
     }
     LaunchedEffect(state.message) {state.message?.let {snackbar.showSnackbar(it);vm.notice(null)}}
-    BackHandler(page.isNotBlank()) {if(page=="login") vm.clearLoginError(); page=if(page=="scanner")"laundry" else if(page=="webLogin")"login" else if(page in setOf("rechargeCard","rechargePower"))"recharge" else ""}
+    BackHandler(page.isNotBlank()) {if(page=="login") vm.clearLoginError(); page=if(page=="scanner")"laundry" else if(page=="waterScanner")waterScanReturn else if(page=="webLogin")"login" else if(page in setOf("rechargeCard","rechargePower"))"recharge" else ""}
     if(page=="scanner") {BarcodeCamera(onFound={page="laundry";vm.scanWasher(it)},onClose={page="laundry"},onError=vm::notice,onPickPhoto=::pickWasherPhoto,notice=state.message,onDismissNotice={vm.notice(null)});return}
+    if(page=="waterScanner") {BarcodeCamera(onFound={qr->page=waterScanReturn;vm.bindCloudWater(qr){page="water"}},onClose={page=waterScanReturn},onError=vm::notice,onPickPhoto={pickWaterPhoto(waterScanReturn)},notice=state.message,onDismissNotice={vm.notice(null)},prompt="对准水表二维码");return}
     val titles=mapOf("water" to "热水洗澡","laundry" to "洗衣机","setup" to "首次配置","dorm" to "宿舍与水控","powerSetup" to "绑定宿舍电表","login" to "连接校园卡","webLogin" to "学校网页登录","laundryLogin" to "U净登录","recharge" to "校园充值","rechargeCard" to "校园卡充值","rechargePower" to "宿舍电费充值","import" to "导入热水配置","washerSetup" to "常用洗衣机","reminders" to "洗衣提醒","updates" to "版本与更新","advanced" to "故障排查","usage" to "快捷使用")
     // WebView draws through Android's native view hierarchy. Do not record its
     // content into the Compose glass backdrop; vendor GPU paths can retain a
@@ -341,9 +375,38 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
                 catch(_:android.content.ActivityNotFoundException){vm.notice("未能打开微信，请确认已安装微信，或使用官方中转页。")}
                 catch(_:SecurityException){vm.notice("系统阻止打开入口，请在微信搜索学校官方服务。")}
             }
-            "water"->WaterScreen(state,padding,::navigate,inspect={withBle("inspect")},review={withBle("review")}){finish->withBle(if(finish)"finish" else "start")}
+            "water"->WaterScreen(
+                state,
+                padding,
+                ::navigate,
+                inspect={withBle("inspect")},
+                review={withBle("review")},
+                operate={finish->withBle(if(finish)"finish" else "start")},
+                cloudRefresh={ vm.refreshCloudWater(deep=state.water.cloudGatewayEnum==com.beamjason.xiaorichang.net.CloudWaterGateway.DEVPLAT) },
+                cloudOperate={ close -> vm.operateCloudWater(close) },
+                cloudScan={ scanCloudWater("water") },
+                cloudPickPhoto={ pickWaterPhoto("water") },
+                cloudBind={ code -> vm.bindCloudWater(code) { page="water" } },
+                cloudSync={ vm.syncCloudWaterBinding { page="water" } },
+                cloudClear={ vm.clearCloudWaterBinding { page="dorm" } }
+            )
             "setup"->SetupScreen(state,padding,::navigate)
-            "dorm"->DormScreen(state,padding,vm,{withBle("scan")},::importPlatform,::navigate,onSaved={if(page=="dorm"){tab=0;page=""}})
+            "dorm"->DormScreen(
+                state,
+                padding,
+                vm,
+                {withBle("scan")},
+                ::importPlatform,
+                ::navigate,
+                onSaved={if(page=="dorm"){tab=0;page=""}},
+                cloudWaterActions=CloudWaterSetupActions(
+                    onScan={ scanCloudWater("dorm") },
+                    onPickPhoto={ pickWaterPhoto("dorm") },
+                    onBind={ code -> vm.bindCloudWater(code) { page="water" } },
+                    onSync={ vm.syncCloudWaterBinding { page="water" } },
+                    onClear={ vm.clearCloudWaterBinding() }
+                )
+            )
             "powerSetup"->PowerSetupScreen(
                 state,
                 padding,
@@ -361,7 +424,7 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
                 padding=padding,
                 onLogin={account,password,savePassword->
                     vm.loginWithPassword(account,password,savePassword) { saved ->
-                        page=if(vm.state.value.water.configured) "" else if(saved.portalDormAddress.isNotBlank()) "dorm" else "setup"
+                        page=if(vm.state.value.water.anyWaterConfigured) "" else if(saved.portalDormAddress.isNotBlank()) "dorm" else "setup"
                     }
                 },
                 onClearSavedPassword=vm::clearSavedPassword,
@@ -372,7 +435,7 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
                 onUseWebLogin={ vm.clearLoginError(); page="webLogin" },
                 onDismissError=vm::clearLoginError
             )
-            "webLogin"->Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(horizontal=12.dp)) {OfficialBrowser(onLogin={value->vm.acceptLogin(value){page=if(vm.state.value.water.configured)"" else if(value.portalDormAddress.isNotBlank())"dorm" else "setup"}},onError=vm::notice)}
+            "webLogin"->Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(horizontal=12.dp)) {OfficialBrowser(onLogin={value->vm.acceptLogin(value){page=if(vm.state.value.water.anyWaterConfigured)"" else if(value.portalDormAddress.isNotBlank())"dorm" else "setup"}},onError=vm::notice)}
             "import"->Page(padding){Group {Text("导入一次热水配置",style=MaterialTheme.typography.titleLarge);Hint("选择开发者提供的平台配置，或你本人的 waterconfig 文件。之后通过学校账号选择自己的宿舍。");ActionButton("选择配置文件",onClick=::import)}}
             else->when(tab) {
                 0->HomeScreen(
