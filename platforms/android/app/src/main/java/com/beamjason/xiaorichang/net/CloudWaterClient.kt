@@ -122,7 +122,9 @@ open class CloudWaterClient(
         )
         val bound = data.jsonText("isbind").trim() == "1"
         val gw = CloudWaterGateway.fromCode(data.jsonText("gateway"))
-        val devno = data.jsonText("devno").trim()
+        val devno = runCatching {
+            CloudWaterProtocol.extractDeviceCode(data.jsonText("devno"))
+        }.getOrNull().orEmpty()
         CloudWaterBinding(
             bound = bound && gw != null && devno.isNotBlank(),
             gateway = gw,
@@ -144,7 +146,8 @@ open class CloudWaterClient(
             CloudWaterGateway.DEVPLAT -> "/ykt-mini/api/water/devplat/getWaterMoney"
         }
         val moneyData = requireDataObject(postEnvelope(moneyPath, c, JSONObject(), gateway))
-        val freeze = moneyData.jsonText("freeze").toDoubleOrNull() ?: 0.0
+        val freeze = moneyData.jsonText("freeze").trim().toDoubleOrNull()?.takeIf(Double::isFinite)
+            ?: error("水费扣费模式格式异常")
         val busicode = moneyData.jsonText("busicode").trim()
         if (freeze >= 0.0) {
             val balRoot = postEnvelope("/ykt-mini/scanpay/getUserBalance", c, JSONObject(), gateway)
@@ -156,7 +159,7 @@ open class CloudWaterClient(
                 is String -> balRaw.trim()
                 else -> ""
             }
-            val balNum = balText.toDoubleOrNull()
+            val balNum = balText.toDoubleOrNull()?.takeIf(Double::isFinite)
             CloudWaterBilling.CampusBalance(
                 freezeYuan = freeze,
                 balanceYuan = balText.ifBlank { null },
@@ -254,7 +257,9 @@ open class CloudWaterClient(
                         gateway
                     )
                 )
-                val imei = data.jsonText("imei").trim().ifBlank { cleanCode }
+                val imei = runCatching {
+                    CloudWaterProtocol.extractDeviceCode(data.jsonText("imei"))
+                }.getOrElse { cleanCode }
                 val name = firstDeviceName(data)
                 val online = data.jsonText("onlinestate").trim() == "1"
                 val work = data.jsonText("workstate").trim()
@@ -276,7 +281,9 @@ open class CloudWaterClient(
                         gateway
                     )
                 )
-                val canonical = data.jsonText("device_code").trim().ifBlank { cleanCode }
+                val canonical = runCatching {
+                    CloudWaterProtocol.extractDeviceCode(data.jsonText("device_code"))
+                }.getOrElse { cleanCode }
                 val name = firstDeviceName(data)
                 val status = when (data.jsonText("device_status").trim()) {
                     "free" -> CloudWaterStatus.FREE
@@ -653,6 +660,8 @@ open class CloudWaterClient(
         data.jsonText("devname").trim()
             .ifBlank { data.jsonText("name").trim() }
             .ifBlank { data.jsonText("devicename").trim() }
+            .filterNot(Char::isISOControl)
+            .take(64)
 
     private fun mapDevPlatStatus(raw: String): CloudWaterStatus = when (raw) {
         "1" -> CloudWaterStatus.FREE

@@ -141,7 +141,7 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
             activity.startActivity(Intent.createChooser(send,"导出机身关水原始记录"))
         } catch(_:Exception){vm.notice("原始记录暂未生成，请完成现场操作后再导出")}
     }}
-    var pendingCameraTarget by remember { mutableStateOf("scanner") }
+    var pendingCameraTarget by rememberSaveable { mutableStateOf("scanner") }
     var waterScanReturn by rememberSaveable { mutableStateOf("dorm") }
     val cameraLauncher=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if(granted) page=pendingCameraTarget
@@ -159,7 +159,7 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
         if(ContextCompat.checkSelfPermission(activity,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED) page="waterScanner" else cameraLauncher.launch(Manifest.permission.CAMERA)
     }
     var decodingWasherPhoto by remember { mutableStateOf(false) }
-    var photoScanMode by remember { mutableStateOf("washer") }
+    var photoScanMode by rememberSaveable { mutableStateOf("washer") }
     val washerPhotoPicker=rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if(uri==null || decodingWasherPhoto) return@rememberLauncherForActivityResult
         decodingWasherPhoto=true
@@ -337,9 +337,9 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
     }
     LaunchedEffect(Unit) {vm.resume()}
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {scope.launch{updates.check()};vm.resume();laundryReminders.restore();mode=glassMode(activity,glassEnabled);ujingAppInstalled=isUjingAppInstalled(activity)}
-    LaunchedEffect(page,tab,state.campus.owner,state.water.hasPlatform,state.water.isCloudWater) {
+    LaunchedEffect(page,tab,state.campus.owner,state.water.hasPlatform,state.water.isCloudWater,state.storageIssue) {
         if(page=="dorm" && state.campus.configured && state.water.hasPlatform && !state.water.isCloudWater && state.dormSetup.levels.isEmpty())vm.loadDorm()
-        if(page=="water" && state.campus.configured && state.water.isCloudWater && System.currentTimeMillis()-state.cloudWater.lastCheckedAt>5_000L)vm.refreshCloudWater(false)
+        if(page=="water" && !state.storageIssue && state.campus.configured && state.water.isCloudWater && System.currentTimeMillis()-state.cloudWater.lastCheckedAt>5_000L)vm.refreshCloudWater(false)
         if(page=="laundry")vm.refreshWasher()
         if(tab==1 && page.isBlank() && state.campus.configured)vm.loadCardRecords(false)
         while(isActive) {
@@ -388,7 +388,7 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
                 cloudPickPhoto={ pickWaterPhoto("water") },
                 cloudBind={ code -> vm.bindCloudWater(code) { page="water" } },
                 cloudSync={ vm.syncCloudWaterBinding { page="water" } },
-                cloudClear={ vm.clearCloudWaterBinding() }
+                cloudClear={ vm.clearCloudWaterBinding { page="dorm" } }
             )
             "setup"->SetupScreen(state,padding,::navigate)
             "dorm"->DormScreen(

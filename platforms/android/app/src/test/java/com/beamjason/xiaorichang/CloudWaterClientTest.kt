@@ -431,4 +431,85 @@ class CloudWaterClientTest {
         assertEquals("GD_TEST", meter.cloudDeviceCode)
         assertEquals("", meter.cloudDeviceName)
     }
+
+    @Test
+    fun pendingStatusReadHandlesJsonNullAndRejectsBlankAccount() {
+        val withNullUnion = JSONObject()
+            .put("area", "450010")
+            .put("account", "SYS_TEST_01")
+            .put("cardUnion", JSONObject.NULL)
+            .put("gateway", "4")
+            .put("deviceCode", "GD_TEST")
+        val restored = PendingCloudWaterStatus.read(withNullUnion)
+        assertTrue(restored.belongsTo(sampleConfig))
+        assertFalse(restored.belongsTo(sampleConfig.copy(syscustid = "OTHER", cardUnionId = "null")))
+
+        val blankAccount = JSONObject()
+            .put("area", "450010")
+            .put("account", "   ")
+            .put("gateway", "4")
+            .put("deviceCode", "GD_TEST")
+        try {
+            PendingCloudWaterStatus.read(blankAccount)
+            fail("expected blank account to fail")
+        } catch (_: IllegalArgumentException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun checkBillingRejectsMissingOrNonFiniteFreezeAndNonFiniteBalance() = runBlocking {
+        for (badFreeze in listOf("", "NaN", "Infinity")) {
+            val client = CloudWaterClient(requester = { _, _, _ ->
+                JSONObject().put("code", 0).put("data", JSONObject().put("freeze", badFreeze).put("busicode", "W1"))
+            })
+            try {
+                client.checkBilling(sampleConfig, CloudWaterGateway.GD)
+                fail("expected bad freeze '$badFreeze' to fail closed")
+            } catch (_: IllegalStateException) {
+                // expected
+            }
+        }
+
+        val infBalanceClient = CloudWaterClient(requester = { path, _, _ ->
+            when (path) {
+                "/ykt-mini/api/water/gdwater/getWaterMoney" ->
+                    JSONObject().put("code", 0).put("data", JSONObject().put("freeze", 5.0).put("busicode", "W1"))
+                "/ykt-mini/scanpay/getUserBalance" ->
+                    JSONObject().put("code", 0).put("data", JSONObject().put("balance", "Infinity"))
+                else -> error("unexpected $path")
+            }
+        })
+        val bal = infBalanceClient.checkBilling(sampleConfig, CloudWaterGateway.GD) as CloudWaterBilling.CampusBalance
+        assertFalse(bal.sufficient)
+    }
+
+    @Test
+    fun queryBindingAndCheckStatusSanitizeServerCodeAndName() = runBlocking {
+        val badBindingClient = CloudWaterClient(requester = { _, _, _ ->
+            JSONObject().put("code", 0).put(
+                "data",
+                JSONObject().put("isbind", "1").put("gateway", "4").put("devno", "DEV\nBAD")
+            )
+        })
+        val badBinding = badBindingClient.queryBinding(sampleConfig)
+        assertFalse(badBinding.bound)
+        assertEquals("", badBinding.deviceCode)
+
+        val longName = "浴室\u0007" + "A".repeat(80)
+        val checkClient = CloudWaterClient(requester = { _, _, _ ->
+            JSONObject().put("code", 0).put(
+                "data",
+                JSONObject()
+                    .put("imei", "IMEI\nINVALID")
+                    .put("devname", longName)
+                    .put("onlinestate", "1")
+                    .put("workstate", "0")
+            )
+        })
+        val checked = checkClient.checkStatus(sampleConfig, CloudWaterGateway.GD, "CLEAN_CODE_01")
+        assertEquals("CLEAN_CODE_01", checked.deviceCode)
+        assertEquals(64, checked.deviceName.length)
+        assertTrue(checked.deviceName.none(Char::isISOControl))
+    }
 }

@@ -28,12 +28,17 @@ internal data class PendingCloudWaterStatus(
         .put("gateway", gateway.code).put("deviceCode", deviceCode)
 
     companion object {
-        fun read(json: JSONObject): PendingCloudWaterStatus = PendingCloudWaterStatus(
-            json.getString("area"),
-            json.getString("account"),
-            json.optString("cardUnion"),
-            requireNotNull(CloudWaterGateway.fromCode(json.getString("gateway"))),
-            CloudWaterProtocol.extractDeviceCode(json.getString("deviceCode"))
-        )
+        fun read(json: JSONObject): PendingCloudWaterStatus {
+            val area = json.text("area").trim()
+            val account = json.text("account").trim()
+            require(area.isNotBlank() && account.isNotBlank()) { "待核对水表记录缺少账号信息" }
+            return PendingCloudWaterStatus(
+                area,
+                account,
+                json.text("cardUnion").trim(),
+                requireNotNull(CloudWaterGateway.fromCode(json.text("gateway"))),
+                CloudWaterProtocol.extractDeviceCode(json.text("deviceCode"))
+            )
+        }
     }
 }

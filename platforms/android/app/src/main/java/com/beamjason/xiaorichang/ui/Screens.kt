@@ -266,7 +266,7 @@ fun WaterScreen(
             onPickPhoto={ cloudPickPhoto?.invoke() },
             onBind={ code -> cloudBind?.invoke(code) },
             onSync={ cloudSync?.invoke() },
-            onClear={ cloudClear?.invoke(); navigate("dorm") }
+            onClear={ cloudClear?.invoke() }
         )
         return
     }
@@ -444,7 +444,7 @@ private fun CloudWaterScreenContent(
                     Icon(if (expanded) Icons.Default.ExpandMore else CampusSymbols.ChevronForward, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurface)
                 }
                 if (expanded) {
-                    OutlinedButton(onRefresh, enabled = !busy && s.campus.configured, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    OutlinedButton(onRefresh, enabled = !busy && !s.storageIssue && s.campus.configured, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                         NativeText(if (busy) "正在刷新…" else "刷新水表状态")
                     }
                     Hint("水表编号 ${s.water.cloudDeviceCode}")
@@ -849,10 +849,11 @@ fun DormSetupContent(
     }
     if(waterMode=="cloud" && cloudWaterActions!=null) {
         val cloudBusy="cloudWater" in s.busy
+        val cloudLocked=s.unresolvedWater || s.cloudWater.statusUnconfirmed || s.cloudWater.status?.isUsing==true
         Group {
             Row(verticalAlignment=Alignment.CenterVertically) {
                 NativeText("扫码水表",style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
-                PlainAction("切换类型") { if(!s.unresolvedWater) waterMode=null }
+                PlainAction("切换类型") { if(!cloudLocked) waterMode=null }
             }
             Hint("无需打开蓝牙，联网即可远程开停水。")
             if(!s.campus.configured) {
@@ -868,17 +869,17 @@ fun DormSetupContent(
                 }
                 ActionButton(
                     if(cloudBusy) "正在同步…" else "同步学校已绑定的水表",
-                    enabled=!cloudBusy && !s.unresolvedWater,
+                    enabled=!cloudBusy && !cloudLocked,
                     busy=cloudBusy,
                     onClick=cloudWaterActions.onSync
                 )
                 Hint("如果已在微信「e广工商大」绑过水表，点上面直接同步即可。")
                 HorizontalDivider()
                 Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(cloudWaterActions.onScan,enabled=!cloudBusy && !s.unresolvedWater,modifier=Modifier.weight(1f).heightIn(min=48.dp)) {
+                    OutlinedButton(cloudWaterActions.onScan,enabled=!cloudBusy && !cloudLocked,modifier=Modifier.weight(1f).heightIn(min=48.dp)) {
                         NativeText("扫码绑定")
                     }
-                    OutlinedButton(cloudWaterActions.onPickPhoto,enabled=!cloudBusy && !s.unresolvedWater,modifier=Modifier.weight(1f).heightIn(min=48.dp)) {
+                    OutlinedButton(cloudWaterActions.onPickPhoto,enabled=!cloudBusy && !cloudLocked,modifier=Modifier.weight(1f).heightIn(min=48.dp)) {
                         NativeText("相册选图")
                     }
                 }
@@ -898,11 +899,14 @@ fun DormSetupContent(
                                 cloudManualCode=""
                             }
                         },
-                        enabled=!cloudBusy && !s.unresolvedWater,
+                        enabled=!cloudBusy && !cloudLocked,
                         modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)
                     ) {
                         NativeText("查询并绑定")
                     }
+                }
+                if(s.cloudWater.statusUnconfirmed || s.cloudWater.status?.isUsing==true) {
+                    Hint("当前水表正在出水或状态待核对，请先在热水页核对或停水后再更换。",error=true)
                 }
                 s.cloudWater.progress?.let { Hint(it) }
                 s.cloudWater.error?.let { Hint(it,error=true) }
@@ -915,7 +919,7 @@ fun DormSetupContent(
         Group {
             Row(verticalAlignment=Alignment.CenterVertically) {
                 NativeText("蓝牙水控",style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
-                PlainAction("切换类型") { if(!s.unresolvedWater) waterMode=null }
+                PlainAction("切换类型") { if(!s.unresolvedWater && !s.cloudWater.statusUnconfirmed && s.cloudWater.status?.isUsing!=true) waterMode=null }
             }
             Hint("按宿舍楼栋房间选择水控，靠近打开蓝牙核对编号。")
         }
