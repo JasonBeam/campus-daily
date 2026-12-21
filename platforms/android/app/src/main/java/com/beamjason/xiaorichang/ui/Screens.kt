@@ -170,7 +170,21 @@ fun HomeScreen(
             }
             if(s.setupCount<2) Group {NavRow("继续完成设置","学校账号与宿舍，洗衣机可稍后添加",Icons.Outlined.Tune){navigate("setup")}}
             BoxWithConstraints {
-                val water:@Composable (Modifier)->Unit={m->ServiceFeature(m,"热水洗澡",s.water.room.ifBlank {s.campus.dorm},if(!s.water.configured)"待配置" else if(s.unresolvedWater)waterLabel(s) else "可连接",CampusSymbols.Drop){navigate("water")}}
+                val waterDetail = if(s.water.isCloudWater) {
+                    s.water.cloudDeviceName.ifBlank { s.campus.dorm.ifBlank { "扫码水表" } }
+                } else {
+                    s.water.room.ifBlank { s.campus.dorm }
+                }
+                val waterStatus = if(s.water.isCloudWater) {
+                    when(s.cloudWater.status) {
+                        CloudWaterStatus.BUSY -> "正在洗澡"
+                        CloudWaterStatus.FREE -> "可开水"
+                        CloudWaterStatus.OFFLINE -> "水表离线"
+                        CloudWaterStatus.DEVICE_BUSY -> "有人在用"
+                        CloudWaterStatus.UNKNOWN, null -> "已绑定"
+                    }
+                } else if(!s.water.configured) "待配置" else if(s.unresolvedWater) waterLabel(s) else "可连接"
+                val water:@Composable (Modifier)->Unit={m->ServiceFeature(m,"热水洗澡",waterDetail,waterStatus,CampusSymbols.Drop){navigate("water")}}
                 val laundry:@Composable (Modifier)->Unit={m->ServiceFeature(m,"洗衣机",s.washer?.let {"常用 · ${it.number}号"} ?: "登录与扫码绑定",s.washer?.label ?: "待配置",CampusSymbols.Washer){navigate("laundry")}}
                 if(maxWidth<302.dp || LocalDensity.current.fontScale>1.3f)Column(verticalArrangement=Arrangement.spacedBy(12.dp)){water(Modifier.fillMaxWidth());laundry(Modifier.fillMaxWidth())}
                 else Row(horizontalArrangement=Arrangement.spacedBy(12.dp)){water(Modifier.weight(1f));laundry(Modifier.weight(1f))}
@@ -226,7 +240,36 @@ fun waterLabel(s:CampusUiState):String = if(s.waterSession?.waitingForRelease==t
 }
 
 @Composable
-fun WaterScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,inspect:()->Unit={},review:()->Unit={},operate:(Boolean)->Unit) {
+fun WaterScreen(
+    s:CampusUiState,
+    padding:PaddingValues,
+    navigate:(String)->Unit,
+    inspect:()->Unit={},
+    review:()->Unit={},
+    operate:(Boolean)->Unit,
+    cloudRefresh:(()->Unit)?=null,
+    cloudOperate:((Boolean)->Unit)?=null,
+    cloudScan:(()->Unit)?=null,
+    cloudPickPhoto:(()->Unit)?=null,
+    cloudBind:((String)->Unit)?=null,
+    cloudSync:(()->Unit)?=null,
+    cloudClear:(()->Unit)?=null
+) {
+    if(s.water.isCloudWater) {
+        CloudWaterScreenContent(
+            s=s,
+            padding=padding,
+            navigate=navigate,
+            onRefresh={ cloudRefresh?.invoke() },
+            onOperate={ close -> cloudOperate?.invoke(close) },
+            onScan={ cloudScan?.invoke() },
+            onPickPhoto={ cloudPickPhoto?.invoke() },
+            onBind={ code -> cloudBind?.invoke(code) },
+            onSync={ cloudSync?.invoke() },
+            onClear={ cloudClear?.invoke(); navigate("dorm") }
+        )
+        return
+    }
     val stage=s.waterSession?.stage
     val finish=stage in setOf(ShowerStage.ACTIVE,ShowerStage.AUTHORIZATION_WRITE_PENDING) && s.waterSession?.stateReviewRequired!=true && s.waterSession?.waitingForRelease!=true
     val start=stage==null || stage==ShowerStage.SETTLED
@@ -253,8 +296,9 @@ fun WaterScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,in
                     last.payFen?.let {NativeText("¥${moneyFen(it)}",style=MaterialTheme.typography.bodyMedium)}
                 }
             }}
-            if(!s.water.configured)TextButton({navigate("dorm")}) {NativeText("设置校园账号与宿舍")}
-            else Group {
+            if(!s.water.configured) {
+                TextButton({navigate("dorm")}) {NativeText("设置校园账号与宿舍（支持蓝牙或云端扫码水表）")}
+            } else Group {
                 Row(Modifier.fillMaxWidth().heightIn(min=26.dp).clickable {expanded=!expanded},verticalAlignment=Alignment.CenterVertically) {NativeText("连接检查与设备信息",Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.primary);Icon(if(expanded)Icons.Default.ExpandMore else CampusSymbols.ChevronForward,null,Modifier.size(16.dp),tint=MaterialTheme.colorScheme.onSurface)}
                 if(expanded) {
                     if(finish) {
@@ -270,6 +314,7 @@ fun WaterScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,in
                     Hint("只读取设备编号，不会出水。")
                     Hint("水控编号 ${s.water.machineId}")
                     Hint(if(s.water.address!=null)"已保存核对结果；开始洗澡时会再次连接。" else "已保存宿舍配置，连接时仍需核对设备编号。")
+                    TextButton({navigate("dorm")},enabled=!s.unresolvedWater) { NativeText("改用云端扫码水表") }
                 }
             }
             if(!start) {
@@ -282,6 +327,181 @@ fun WaterScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,in
             s.waterError?.let { Hint(it, error=true) }
             ActionButton(if(!s.water.configured)"配置宿舍与水控" else if(finish)"结束并结算" else if(start)"开始洗澡" else "开始下一次洗澡",enabled=!s.storageIssue && !s.transactionBusy,busy="water" in s.busy,aligned=true) {if(!s.water.configured)navigate("dorm") else operate(finish)}
             Hint(if(finish)"结算完成前，请留在水控附近。" else "授权后，按水控上的出水键。")
+        }
+    }
+}
+
+@Composable
+private fun CloudWaterScreenContent(
+    s: CampusUiState,
+    padding: PaddingValues,
+    navigate: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onOperate: (Boolean) -> Unit,
+    onScan: () -> Unit,
+    onPickPhoto: () -> Unit,
+    onBind: (String) -> Unit,
+    onSync: () -> Unit,
+    onClear: () -> Unit
+) {
+    val cw = s.cloudWater
+    val busy = "cloudWater" in s.busy
+    val isUsing = cw.status?.isUsing == true
+    val billing = cw.billing
+    val billingProblem = when (billing) {
+        is CloudWaterBilling.WeChatAutoDebit -> !billing.ready
+        is CloudWaterBilling.CampusBalance -> !billing.sufficient
+        null -> false
+    }
+    val hasProblem = billingProblem || cw.status == CloudWaterStatus.OFFLINE || cw.status == CloudWaterStatus.DEVICE_BUSY || cw.error != null
+    val tokens = LocalCampusTokens.current
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    var manualCode by rememberSaveable { mutableStateOf("") }
+
+    val headline = when {
+        busy -> cw.progress ?: "正在联系水表…"
+        isUsing -> "正在洗澡"
+        cw.status == CloudWaterStatus.OFFLINE -> "水表离线"
+        cw.status == CloudWaterStatus.DEVICE_BUSY -> "水表有人在用"
+        else -> "准备洗澡"
+    }
+    val subtitle = when {
+        busy -> "正在与学校水控通信，稍等一下。"
+        isUsing -> "水表已出水。洗完点「结束用水」，费用会自动结算。"
+        cw.status == CloudWaterStatus.OFFLINE -> "水表目前离线，点下面刷新看看，或检查宿舍水表供电。"
+        cw.status == CloudWaterStatus.DEVICE_BUSY -> "水表正有人在用，等它空了再刷新试试。"
+        billing is CloudWaterBilling.WeChatAutoDebit && !billing.signed -> "需先在微信「e广工商大」热水页完成一次代扣签约，签完回来点刷新即可。"
+        billing is CloudWaterBilling.WeChatAutoDebit && billing.unpaidOrderCount > 0 -> "有 ${billing.unpaidOrderCount} 笔代扣未缴账单，请先在微信「e广工商大」补缴后再开水。"
+        billing is CloudWaterBilling.CampusBalance && !billing.sufficient -> "校园卡余额不足预冻结金额，先充值再开水。"
+        else -> "无需打开蓝牙，点下方「开始洗澡」即可出水。"
+    }
+    val roomLabel = s.water.cloudDeviceName.ifBlank { s.campus.dorm.ifBlank { "扫码水表" } }
+
+    Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+        Page(modifier = Modifier.weight(1f), spacing = 24.dp) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                NativeText("宿舍热水", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                NativeText(roomLabel, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                    if (busy) CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 2.dp)
+                    else Box(
+                        Modifier.size(8.dp).background(
+                            if (hasProblem) tokens.notice else MaterialTheme.colorScheme.primary,
+                            RoundedCornerShape(50)
+                        )
+                    )
+                    NativeText(headline, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                }
+                NativeText(
+                    subtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (hasProblem && !busy) tokens.notice else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Group {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    NativeText("扣费方式", Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val billingBadge = when (billing) {
+                        is CloudWaterBilling.WeChatAutoDebit -> when {
+                            !billing.signed -> "需先在微信签约"
+                            billing.unpaidOrderCount > 0 -> "有待补缴账单"
+                            else -> "微信校园代扣"
+                        }
+                        is CloudWaterBilling.CampusBalance -> "校园卡余额"
+                        null -> "等待核对"
+                    }
+                    NativeText(
+                        billingBadge,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = if (billingProblem) tokens.notice else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                when (billing) {
+                    is CloudWaterBilling.WeChatAutoDebit -> if (billing.ready) {
+                        Hint("免充值，停水后自动结算。")
+                    }
+                    is CloudWaterBilling.CampusBalance -> {
+                        val bal = billing.balanceYuan?.let { "当前余额 ¥${money(it)}" } ?: "余额未返回"
+                        Hint("$bal · 预冻结 ¥${money(billing.freezeYuan.toString())}", error = !billing.sufficient)
+                    }
+                    null -> Hint("刷新状态后自动核对扣费方式与水表状态。")
+                }
+            }
+
+            Group {
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 26.dp).clickable { expanded = !expanded },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    NativeText("水表状态与设备信息", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+                    Icon(if (expanded) Icons.Default.ExpandMore else CampusSymbols.ChevronForward, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurface)
+                }
+                if (expanded) {
+                    OutlinedButton(onRefresh, enabled = !busy && s.campus.configured, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                        NativeText(if (busy) "正在刷新…" else "刷新水表状态")
+                    }
+                    Hint("水表编号 ${s.water.cloudDeviceCode}")
+                    if (cw.lastCheckedAt > 0) Hint("上次核对 ${clockSeconds(cw.lastCheckedAt)}")
+                    HorizontalDivider()
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(onScan, enabled = !busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                            NativeText("扫码换绑")
+                        }
+                        OutlinedButton(onPickPhoto, enabled = !busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                            NativeText("相册选图")
+                        }
+                    }
+                    OutlinedTextField(
+                        value = manualCode,
+                        onValueChange = { manualCode = it },
+                        label = { NativeText("或输入水表编号") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (manualCode.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = { val trimmed = manualCode.trim(); if (trimmed.isNotBlank()) { onBind(trimmed); manualCode = "" } },
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        ) {
+                            NativeText("查询并绑定")
+                        }
+                    }
+                    TextButton(onSync, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                        NativeText("同步学校已绑定的水表")
+                    }
+                    TextButton(onClear, enabled = !busy && !isUsing, modifier = Modifier.fillMaxWidth()) {
+                        NativeText("切换热水类型")
+                    }
+                }
+            }
+        }
+
+        Column(
+            Modifier.widthIn(max = 560.dp).fillMaxWidth().align(Alignment.CenterHorizontally).padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            cw.error?.let { Hint(it, error = true) }
+            ActionButton(
+                text = if (!s.campus.configured) "先登录学校账号" else if (isUsing) "结束用水" else "开始洗澡",
+                enabled = !s.storageIssue && !s.transactionBusy && (!billingProblem || isUsing || !s.campus.configured),
+                busy = busy,
+                aligned = true
+            ) {
+                if (!s.campus.configured) navigate("login")
+                else onOperate(isUsing)
+            }
+            if (!isUsing && s.campus.configured) {
+                TextButton(onClick = { onOperate(true) }, enabled = !s.storageIssue && !s.transactionBusy) {
+                    NativeText("水表已在出水？尝试停水", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            Hint(if (isUsing) "结束确认前，请稍等状态刷新。" else "无需开蓝牙，点按即可远程出水。")
         }
     }
 }
@@ -491,13 +711,18 @@ fun SetupScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit) =
     Column(verticalArrangement=Arrangement.spacedBy(11.dp)) {
         NativeText("已完成 ${s.setupCount} / 2",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
         NativeText(if(s.setupCount==2)"都准备好了" else "完成首次设置",fontSize=26.sp,lineHeight=34.sp,fontWeight=FontWeight.Bold)
-        NativeText(if(!s.campus.configured)"先登录学校账号，再选择宿舍。洗衣机可以稍后添加。" else if(!s.water.configured)"学校账号已登录，接着选择你的宿舍。" else "宿舍已保存，可以开始使用；洗衣机按需添加。",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
+        NativeText(if(!s.campus.configured)"先登录学校账号，再选择宿舍。洗衣机可以稍后添加。" else if(!s.water.anyWaterConfigured)"学校账号已登录，接着配置你的宿舍水控。" else "宿舍水控已保存，可以开始使用；洗衣机按需添加。",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
         LinearProgressIndicator(progress={s.setupCount/2f},modifier=Modifier.fillMaxWidth(),trackColor=MaterialTheme.colorScheme.primary.copy(alpha=.12f))
     }
     Group(padding=PaddingValues(horizontal=16.dp),spacing=0.dp) {
         NavRow("学校账号",if(s.campus.configured)"已登录，可查询校园卡余额" else "登录后自动同步校园卡余额",Icons.Outlined.AccountCircle,s.campus.configured){navigate("login")}
         HorizontalDivider(Modifier.padding(start=40.dp))
-        NavRow("选择宿舍与水控",s.water.room.ifBlank {"选择楼栋房间，确认自己的设备"},Icons.Outlined.Apartment,s.water.configured){navigate("dorm")}
+        NavRow(
+            "选择宿舍与水控",
+            if(s.water.isCloudWater) "云端水表 · ${s.water.cloudDeviceName.ifBlank { s.water.cloudDeviceCode }}" else s.water.room.ifBlank {"支持蓝牙水控或云端扫码水表"},
+            Icons.Outlined.Apartment,
+            s.water.anyWaterConfigured
+        ){navigate("dorm")}
         HorizontalDivider(Modifier.padding(start=40.dp))
         NavRow("洗衣机（可选）",if(s.washers.isEmpty())"可以跳过，需要时再登录 U净并扫码添加" else "已保存 ${s.washers.size} 台机器",CampusSymbols.Washer,s.account!=null && s.washers.isNotEmpty()){navigate(if(s.account==null)"laundryLogin" else "washerSetup")}
     }
@@ -515,16 +740,64 @@ fun SetupScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit) =
 
 data class DormActions(val reload:()->Unit={},val choose:(Option,Int)->Unit={_,_->},val select:(DormWater)->Unit={},val verify:(com.beamjason.xiaorichang.ble.BleCandidate)->Unit={},val save:()->Unit={},val provision:()->Unit={})
 
+data class CloudWaterSetupActions(
+    val onScan: () -> Unit = {},
+    val onPickPhoto: () -> Unit = {},
+    val onBind: (String) -> Unit = {},
+    val onSync: () -> Unit = {},
+    val onClear: () -> Unit = {}
+)
+
 @Composable
-fun DormScreen(s:CampusUiState,padding:PaddingValues,vm:CampusViewModel,requestScan:()->Unit,import:()->Unit,navigate:(String)->Unit,onSaved:()->Unit={}) {
-    DormSetupContent(s,padding,DormActions(vm::loadDorm,vm::chooseDorm,vm::selectMachine,vm::verifyWater,{vm.saveDorm(onSaved)},vm::resume),requestScan,import,navigate,powerChoice=vm::choosePowerApartment,powerRetry={vm.matchPowerAutomatically(true)})
+fun DormScreen(
+    s:CampusUiState,
+    padding:PaddingValues,
+    vm:CampusViewModel,
+    requestScan:()->Unit,
+    import:()->Unit,
+    navigate:(String)->Unit,
+    onSaved:()->Unit={},
+    cloudWaterActions:CloudWaterSetupActions?=null
+) {
+    DormSetupContent(
+        s,
+        padding,
+        DormActions(vm::loadDorm,vm::chooseDorm,vm::selectMachine,vm::verifyWater,{vm.saveDorm(onSaved)},vm::resume),
+        requestScan,
+        import,
+        navigate,
+        powerChoice=vm::choosePowerApartment,
+        powerRetry={vm.matchPowerAutomatically(true)},
+        cloudWaterActions=cloudWaterActions
+    )
 }
 
 @Composable
-fun DormSetupContent(s:CampusUiState,padding:PaddingValues,actions:DormActions,requestScan:()->Unit={},import:()->Unit={},navigate:(String)->Unit={},powerChoice:(CampusPowerCandidate)->Unit={},powerRetry:()->Unit={}) = Page(padding) {
+fun DormSetupContent(
+    s:CampusUiState,
+    padding:PaddingValues,
+    actions:DormActions,
+    requestScan:()->Unit={},
+    import:()->Unit={},
+    navigate:(String)->Unit={},
+    powerChoice:(CampusPowerCandidate)->Unit={},
+    powerRetry:()->Unit={},
+    cloudWaterActions:CloudWaterSetupActions?=null
+) = Page(padding) {
     var expandedLevel by rememberSaveable { mutableIntStateOf(-1) }
     var showManualDorm by rememberSaveable {mutableStateOf(false)}
     var showOtherRadios by rememberSaveable { mutableStateOf(false) }
+    var waterMode by rememberSaveable(s.water.isCloudWater, s.water.configured) {
+        mutableStateOf(
+            when {
+                cloudWaterActions == null -> "ble"
+                s.water.isCloudWater -> "cloud"
+                s.water.configured -> "ble"
+                else -> null
+            }
+        )
+    }
+    var cloudManualCode by rememberSaveable { mutableStateOf("") }
     Group {
         val acc=s.schoolAccount
         val autoLabel=acc?.autoLogin(System.currentTimeMillis())?.statusLabel ?: "未开启"
@@ -534,9 +807,105 @@ fun DormSetupContent(s:CampusUiState,padding:PaddingValues,actions:DormActions,r
     if(s.campus.portalDormAddress.isNotBlank()) Group {
         NativeText("学校登记宿舍",style=MaterialTheme.typography.titleMedium)
         Hint(s.campus.portalDormAddress)
-        if(s.dormSetup.autoMatched)Hint("已匹配热水宿舍，请核对后保存。")
+        if(waterMode=="ble" && s.dormSetup.autoMatched)Hint("已匹配热水宿舍，请核对后保存。")
     }
     AutomaticPowerContent(s,powerChoice,powerRetry)
+    if(cloudWaterActions!=null && waterMode==null) {
+        Group {
+            NativeText("选择热水类型",style=MaterialTheme.typography.titleMedium)
+            Hint("请按所在宿舍楼使用的热水方式二选一：")
+            NavRow(
+                "蓝牙水控",
+                "匹配宿舍房间并核对机身编号，靠近打开蓝牙出水",
+                Icons.Default.Bluetooth,
+                s.water.configured
+            ) {
+                waterMode="ble"
+            }
+            NavRow(
+                "扫码水表",
+                "无需蓝牙，扫码或同步已绑水表，支持微信校园代扣",
+                CampusSymbols.Drop,
+                s.water.isCloudWater
+            ) {
+                waterMode="cloud"
+            }
+        }
+        return@Page
+    }
+    if(waterMode=="cloud" && cloudWaterActions!=null) {
+        val cloudBusy="cloudWater" in s.busy
+        Group {
+            Row(verticalAlignment=Alignment.CenterVertically) {
+                NativeText("扫码水表",style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
+                PlainAction("切换类型") { if(!s.unresolvedWater) waterMode=null }
+            }
+            Hint("无需打开蓝牙，联网即可远程开停水。")
+            if(!s.campus.configured) {
+                ActionButton("先登录学校账号") { navigate("login") }
+            } else {
+                if(s.water.isCloudWater) {
+                    NavRow(
+                        s.water.cloudDeviceName.ifBlank { "已绑定水表" },
+                        "编号 ${s.water.cloudDeviceCode} · 点此去洗澡",
+                        CampusSymbols.Drop,
+                        done=true
+                    ) { navigate("water") }
+                }
+                ActionButton(
+                    if(cloudBusy) "正在同步…" else "同步学校已绑定的水表",
+                    enabled=!cloudBusy && !s.unresolvedWater,
+                    busy=cloudBusy,
+                    onClick=cloudWaterActions.onSync
+                )
+                Hint("如果已在微信「e广工商大」绑过水表，点上面直接同步即可。")
+                HorizontalDivider()
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(cloudWaterActions.onScan,enabled=!cloudBusy && !s.unresolvedWater,modifier=Modifier.weight(1f).heightIn(min=48.dp)) {
+                        NativeText("扫码绑定")
+                    }
+                    OutlinedButton(cloudWaterActions.onPickPhoto,enabled=!cloudBusy && !s.unresolvedWater,modifier=Modifier.weight(1f).heightIn(min=48.dp)) {
+                        NativeText("相册选图")
+                    }
+                }
+                OutlinedTextField(
+                    value=cloudManualCode,
+                    onValueChange={ cloudManualCode=it },
+                    label={ NativeText("或手动输入水表编号") },
+                    singleLine=true,
+                    modifier=Modifier.fillMaxWidth()
+                )
+                if(cloudManualCode.isNotBlank()) {
+                    OutlinedButton(
+                        onClick={
+                            val code=cloudManualCode.trim()
+                            if(code.isNotBlank()) {
+                                cloudWaterActions.onBind(code)
+                                cloudManualCode=""
+                            }
+                        },
+                        enabled=!cloudBusy && !s.unresolvedWater,
+                        modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)
+                    ) {
+                        NativeText("查询并绑定")
+                    }
+                }
+                s.cloudWater.progress?.let { Hint(it) }
+                s.cloudWater.error?.let { Hint(it,error=true) }
+            }
+        }
+        Hint("若该楼栋走微信校园代扣，首次使用需先在微信「e广工商大」热水页完成一次签约。")
+        return@Page
+    }
+    if(cloudWaterActions!=null) {
+        Group {
+            Row(verticalAlignment=Alignment.CenterVertically) {
+                NativeText("蓝牙水控",style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
+                PlainAction("切换类型") { if(!s.unresolvedWater) waterMode=null }
+            }
+            Hint("按宿舍楼栋房间选择水控，靠近打开蓝牙核对编号。")
+        }
+    }
     var search by rememberSaveable { mutableStateOf("") }
     var backupAccess by rememberSaveable {mutableStateOf(false)}
     val d=s.dormSetup; val busy="dorm" in s.busy || "verify" in s.busy || "saveDorm" in s.busy

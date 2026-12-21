@@ -11,19 +11,27 @@ data class WaterSettings(
     val secret: String = "", val sid: String = "", val studentId: String = "", val schoolId: String = "",
     val machineId: String = "", val bleName: String = "", val typeId: Int = -1, val version: Int = 1,
     val address: String? = null, val room: String = "", val access:WaterAccessSession? = null,
-    val serverMac: String? = null
+    val serverMac: String? = null,
+    val cloudGateway: String = "",
+    val cloudDeviceCode: String = "",
+    val cloudDeviceName: String = ""
 ) {
     val hasPlatform get() = (access?.let{runCatching{it.validate()}.isSuccess} == true || secret.isNotBlank() && sid.isNotBlank()) && bleName.isNotBlank() && typeId >= 0 && version > 0
     val configured get() = runCatching { profile().validate() }.isSuccess
+    val cloudGatewayEnum: CloudWaterGateway? get() = CloudWaterGateway.fromCode(cloudGateway)
+    val isCloudWater get() = cloudGatewayEnum != null && cloudDeviceCode.isNotBlank()
+    val anyWaterConfigured get() = configured || isCloudWater
     fun profile() = WaterProfile(secret, sid, studentId, schoolId, machineId.uppercase(), bleName, typeId, version,access=access)
     fun platform() = HotWaterProfile(secret, sid, bleName, typeId, version,access)
     fun json() = JSONObject().put("secret",secret).put("sid",sid).put("studentId",studentId).put("schoolId",schoolId)
         .put("machineId",machineId).put("bleName",bleName).put("typeId",typeId).put("version",version).put("address",address).put("room",room).put("access",access?.json()).put("serverMac",serverMac)
+        .put("cloudGateway",cloudGateway).put("cloudDeviceCode",cloudDeviceCode).put("cloudDeviceName",cloudDeviceName)
     companion object {
         fun read(j: JSONObject) = WaterSettings(j.text("secret"),j.text("sid"),j.text("studentId").ifBlank { j.text("studentID") },
             j.text("schoolId").ifBlank { j.text("schoolID") },j.text("machineId").ifBlank { j.text("machineID") },j.text("bleName"),
             j.optInt("typeId",j.optInt("typeID",-1)),j.optInt("version",1),j.text("address").takeIf(String::isNotBlank),j.text("room"),j.optJSONObject("access")?.let{WaterAccessSession.read(it)},
-            normalizeBluetoothAddress(j.text("serverMac")))
+            normalizeBluetoothAddress(j.text("serverMac")),
+            j.text("cloudGateway"),j.text("cloudDeviceCode"),j.text("cloudDeviceName"))
     }
 }
 

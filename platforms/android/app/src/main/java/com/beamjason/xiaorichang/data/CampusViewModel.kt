@@ -39,6 +39,13 @@ data class CardRecordsUiState(
     val stats: SpendStats? = null,
     val statsLoading: Boolean = false
 )
+data class CloudWaterUiState(
+    val status: CloudWaterStatus? = null,
+    val billing: CloudWaterBilling? = null,
+    val progress: String? = null,
+    val lastCheckedAt: Long = 0,
+    val error: String? = null
+)
 data class CampusUiState(val campus:CampusConfig=CampusConfig(),val water:WaterSettings=WaterSettings(),val account:UjingAccount?=null,
     val washers:List<SavedWasher> = emptyList(),val selectedWasher:String?=null,val washer:WasherSnapshot?=null,val cache:BalanceCache=BalanceCache(),
     val cardError:String?=null,val powerError:String?=null,val washerError:String?=null,val waterError:String?=null,val waterSession:ShowerSession?=null,
@@ -47,11 +54,12 @@ data class CampusUiState(val campus:CampusConfig=CampusConfig(),val water:WaterS
     val matchingPower:Boolean=false,val powerChoices:List<CampusPowerCandidate> = emptyList(),val powerMatchIssue:String?=null,
     val waterInspection:String?=null,val pendingWaterHistory:Int=0,val allowsDebtShower:Boolean=false,val debtShowerTurnOffUnstored:Boolean=false,
     val schoolAccount:SchoolAccount?=null,val loginError:String?=null,val loginBlock:SchoolLoginBlock?=null,val loginClearPasswordTick:Int=0,
-    val cardRecords:CardRecordsUiState=CardRecordsUiState()) {
-    val setupCount get() = (if(campus.configured) 1 else 0)+(if(water.configured) 1 else 0)
+    val cardRecords:CardRecordsUiState=CardRecordsUiState(),
+    val cloudWater:CloudWaterUiState=CloudWaterUiState()) {
+    val setupCount get() = (if(campus.configured) 1 else 0)+(if(water.anyWaterConfigured) 1 else 0)
     val unresolvedWater get() = waterSession!=null && waterSession.stage!=ShowerStage.SETTLED
     val unresolvedLaundry get() = checkout!=null && checkout.stage!=CheckoutStage.COMPLETED
-    val transactionBusy get() = busy.any { it in setOf("water","verify","order","payment","cancel","orderRefresh") }
+    val transactionBusy get() = busy.any { it in setOf("water","verify","order","payment","cancel","orderRefresh","cloudWater") }
 }
 
 /** State is retained across Activity recreation; credentials and transaction markers
@@ -62,7 +70,8 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
     private val powerMeterReader:suspend (CampusConfig,String)->List<PowerMeter> = {c,b->CampusClient().powerMeters(c,b)},
     suppliedWaterTransport:WaterTransport? = null,
     private val campusApi:CampusClient = CampusClient(),
-    suppliedAmmeterTransport:AmmeterTransport? = null):AndroidViewModel(application) {
+    suppliedAmmeterTransport:AmmeterTransport? = null,
+    private val cloudWaterApi:CloudWaterClient = CloudWaterClient()):AndroidViewModel(application) {
     private val secure=SecureStore(application)
     private val laundryApi=UjingClient()
     private val transport=suppliedWaterTransport ?: BleWaterTransport(application)
@@ -98,7 +107,11 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
     private fun provisionBundledPlatform() {
         val current=_state.value
         if(current.water.hasPlatform || current.unresolvedWater || current.storageIssue || current.transactionBusy)return
-        val seed=bundledPlatform ?: return
+        val seed=bundledPlatform?.copy(
+            cloudGateway=current.water.cloudGateway,
+            cloudDeviceCode=current.water.cloudDeviceCode,
+            cloudDeviceName=current.water.cloudDeviceName
+        ) ?: return
         try {
             saveSettings(current.campus,seed)
             _state.update{it.copy(water=seed)}
@@ -342,10 +355,10 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
             )
         val next=if(!moved && samePerson) own.copy(dorm=old.dorm.ifBlank{own.dorm},buildingId=old.buildingId,meterId=old.meterId,portalDormAddress=c.portalDormAddress.ifBlank{old.portalDormAddress},bleMeterName=old.bleMeterName) else own
         val changed=!samePerson
-        val water=if((changed || moved) && _state.value.water.access!=null) WaterSettings() else if(changed || moved) _state.value.water.copy(studentId="",schoolId="",machineId="",address=null,room="") else _state.value.water
+        val water=if((changed || moved) && _state.value.water.access!=null) WaterSettings() else if(changed || moved) _state.value.water.copy(studentId="",schoolId="",machineId="",address=null,room="",cloudGateway="",cloudDeviceCode="",cloudDeviceName="") else _state.value.water
         saveSettings(next,water)
         if(changed || !old.sameCardSession(next)) clearCardRecordsSession(resetPrefs=changed)
-        _state.update { it.copy(campus=next,water=water,waterInspection=null,schoolAccount=account,loginError=null,loginBlock=null,
+        _state.update { it.copy(campus=next,water=water,waterInspection=null,cloudWater=if(changed || moved) CloudWaterUiState() else it.cloudWater,schoolAccount=account,loginError=null,loginBlock=null,
             cache=if(changed) BalanceCache(owner=next.owner,cardOwner=next.cardOwner) else {
                 val card=if(it.cache.cardOwner!=next.cardOwner) it.cache.copy(owner=next.owner,card=null,cardAt=0,cardOwner=next.cardOwner) else it.cache.copy(owner=next.owner,cardOwner=next.cardOwner)
                 if(moved) card.copy(power=null,powerAt=0) else card
@@ -369,7 +382,11 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         val current=_state.value
         check(current.campus.sameDormSession(c) || current.campus.sameAccountAs(c)){"账号或宿舍已变化，请重新读取"}
         check(current.water==old){"热水配置已变化，请重试"}
-        val next=if(identity!=null)migrateWaterToDirect(old,seed,identity,c.waterAccessOwner(),_state.value.unresolvedWater) else seed
+        val next=(if(identity!=null)migrateWaterToDirect(old,seed,identity,c.waterAccessOwner(),_state.value.unresolvedWater) else seed).copy(
+            cloudGateway=old.cloudGateway,
+            cloudDeviceCode=old.cloudDeviceCode,
+            cloudDeviceName=old.cloudDeviceName
+        )
         saveSettings(current.campus,next);_state.update{it.copy(water=next,dormSetup=DormSetup(),waterInspection=null)}
     }
     fun importConfig(text:String,platformOnly:Boolean=false) = action("import") {
@@ -384,7 +401,17 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         require(w.hasPlatform) { "请选择热水接入文件或本人 waterconfig 文件" }
         require(w.secret.length<=256 && w.sid.length<=128 && w.bleName.length<=64)
         // Imported MAC/address is never treated as physically verified.
-        val safe=w.copy(address=null,serverMac=null)
+        val validCloudGw=CloudWaterGateway.fromCode(w.cloudGateway)?.code.orEmpty()
+        val validCloudCode=if(validCloudGw.isNotBlank()) {
+            try { CloudWaterProtocol.extractDeviceCode(w.cloudDeviceCode) } catch(_:Exception) { "" }
+        } else ""
+        val safe=w.copy(
+            address=null,
+            serverMac=null,
+            cloudGateway=if(platformOnly || validCloudCode.isBlank()) "" else validCloudGw,
+            cloudDeviceCode=if(platformOnly) "" else validCloudCode,
+            cloudDeviceName=if(platformOnly || validCloudCode.isBlank()) "" else w.cloudDeviceName.trim().take(64).filterNot(Char::isISOControl)
+        )
         if(safe.machineId.isNotBlank()) safe.profile().validate()
         saveSettings(_state.value.campus,safe); _state.update { it.copy(water=safe,dormSetup=DormSetup(),waterInspection=null,message="热水配置已导入，可继续选择自己的宿舍") }
     }
@@ -569,7 +596,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         require(d.path.size==4); val room=d.path[1].name+d.path[3].name
         check(s.water.access==null){"请先更新热水连接"}
         val retained=previouslyVerifiedAddress(s.water,who.studentId,who.schoolId,m.machineId,room)
-        val water=s.water.copy(studentId=who.studentId,schoolId=who.schoolId,machineId=m.machineId,address=d.verifiedAddress ?: retained,room=room,serverMac=normalizeBluetoothAddress(m.bleName))
+        val water=s.water.copy(studentId=who.studentId,schoolId=who.schoolId,machineId=m.machineId,address=d.verifiedAddress ?: retained,room=room,serverMac=normalizeBluetoothAddress(m.bleName),cloudGateway="",cloudDeviceCode="",cloudDeviceName="")
         water.profile().validate()
         val address=PortalDormAddress.parse(s.campus.portalDormAddress)
         val keepPower=address?.keepsPowerBinding(d.path.map{it.name},s.campus.dorm,s.cache.power?.room)==true
@@ -581,7 +608,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         // after it succeeds can only discard cached balances, not leave a
         // newly saved controller hidden behind stale in-memory settings.
         write("campus.balance-cache",cache.json());saveSettings(c,water)
-        _state.update { it.copy(water=water,campus=c,cache=cache,waterInspection=null,message=if(water.address!=null) "宿舍和已核对水控已保存" else "宿舍已保存，首次开始时会读取并核对水控编号") }
+        _state.update { it.copy(water=water,campus=c,cache=cache,waterInspection=null,cloudWater=CloudWaterUiState(),message=if(water.address!=null) "宿舍和已核对水控已保存" else "宿舍已保存，首次开始时会读取并核对水控编号") }
         onSaved()
     }
     fun loadPower() = action("powerSetup") {
@@ -810,6 +837,185 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         notice(if(active)"水控当前返回使用中；本次只读取状态，未发送关水或结算" else "水控未返回使用中状态，请核对现场及官方用水记录")
     }
     fun waterDiagnosticReport()=WaterDiagnosticStore.report(getApplication<Application>(),waterController.session)
+    fun syncCloudWaterBinding(preferred:CloudWaterGateway=CloudWaterGateway.GD,onBound:()->Unit={}) = action("cloudWater") {
+        transactionAllowed()
+        val s=_state.value
+        check(!s.unresolvedWater) { "当前有未完成蓝牙热水会话，请先核对后再切换" }
+        require(s.campus.configured) { "请先登录学校账号" }
+        _state.update { it.copy(cloudWater=it.cloudWater.copy(progress="正在同步学校已绑定水表…",error=null)) }
+        try {
+            val (used,binding)=withAutoRenew(s.campus) { cloudWaterApi.queryBinding(it,preferred) }
+            if(!binding.bound || binding.gateway==null || binding.deviceCode.isBlank()) {
+                _state.update { it.copy(cloudWater=it.cloudWater.copy(progress=null)) }
+                notice("暂未查到学校已绑定的云端水表，请扫码或输入设备号绑定")
+                return@action
+            }
+            val checked=try { cloudWaterApi.checkStatus(used,binding.gateway,binding.deviceCode) } catch(e:CancellationException) { throw e } catch(e:CampusSessionExpiredException) { throw e } catch(_:Exception) { null }
+            val billing=try { cloudWaterApi.checkBilling(used,binding.gateway) } catch(e:CancellationException) { throw e } catch(e:CampusSessionExpiredException) { throw e } catch(_:Exception) { null }
+            val current=_state.value
+            check(current.campus.sameCardSession(used) || current.campus.sameAccountAs(used)) { "学校账号已变化，请重试" }
+            val nextWater=current.water.copy(
+                cloudGateway=binding.gateway.code,
+                cloudDeviceCode=checked?.deviceCode ?: binding.deviceCode,
+                cloudDeviceName=checked?.deviceName?.takeIf(String::isNotBlank) ?: current.water.cloudDeviceName
+            )
+            saveSettings(current.campus,nextWater)
+            _state.update {
+                it.copy(
+                    water=nextWater,
+                    cloudWater=CloudWaterUiState(
+                        status=checked?.status,
+                        billing=billing,
+                        progress=null,
+                        lastCheckedAt=if(checked!=null) System.currentTimeMillis() else 0L,
+                        error=null
+                    ),
+                    message="已同步扫码水表 ${nextWater.cloudDeviceName.ifBlank { nextWater.cloudDeviceCode }}"
+                )
+            }
+            onBound()
+        } catch(e:Exception) {
+            if(e is CancellationException && e !is TimeoutCancellationException) throw e
+            _state.update { it.copy(cloudWater=it.cloudWater.copy(progress=null,error=message(e))) }
+            throw e
+        }
+    }
+    fun bindCloudWater(rawInput:String,preferred:CloudWaterGateway=CloudWaterGateway.GD,onBound:()->Unit={}) = action("cloudWater") {
+        transactionAllowed()
+        val s=_state.value
+        check(!s.unresolvedWater) { "当前有未完成蓝牙热水会话，请先核对后再绑定云端水表" }
+        require(s.campus.configured) { "请先登录学校账号" }
+        _state.update { it.copy(cloudWater=it.cloudWater.copy(progress="正在查询并绑定水表…",error=null)) }
+        try {
+            val (used,outcome)=withAutoRenew(s.campus) { cloudWaterApi.bindAndCheck(it,rawInput,preferred) }
+            val billing=try { cloudWaterApi.checkBilling(used,outcome.gateway) } catch(e:CancellationException) { throw e } catch(e:CampusSessionExpiredException) { throw e } catch(_:Exception) { null }
+            val current=_state.value
+            check(current.campus.sameCardSession(used) || current.campus.sameAccountAs(used)) { "学校账号已变化，请重试" }
+            val nextWater=current.water.copy(
+                cloudGateway=outcome.gateway.code,
+                cloudDeviceCode=outcome.deviceCode,
+                cloudDeviceName=outcome.deviceName
+            )
+            saveSettings(current.campus,nextWater)
+            _state.update {
+                it.copy(
+                    water=nextWater,
+                    cloudWater=CloudWaterUiState(
+                        status=outcome.status,
+                        billing=billing,
+                        progress=null,
+                        lastCheckedAt=System.currentTimeMillis(),
+                        error=null
+                    ),
+                    message="已绑定扫码水表 ${outcome.deviceName.ifBlank { outcome.deviceCode }}"
+                )
+            }
+            onBound()
+        } catch(e:Exception) {
+            if(e is CancellationException && e !is TimeoutCancellationException) throw e
+            _state.update { it.copy(cloudWater=it.cloudWater.copy(progress=null,error=message(e))) }
+            throw e
+        }
+    }
+    fun refreshCloudWater(deep:Boolean=false) = action("cloudWater") {
+        val s=_state.value
+        val gw=s.water.cloudGatewayEnum ?: error("尚未绑定云端水表")
+        val code=s.water.cloudDeviceCode.takeIf(String::isNotBlank) ?: error("尚未绑定云端水表")
+        require(s.campus.configured) { "请先登录学校账号" }
+        _state.update { it.copy(cloudWater=it.cloudWater.copy(progress="正在查询水表与代扣状态…",error=null)) }
+        try {
+            val (used,checked)=withAutoRenew(s.campus) { cloudWaterApi.checkStatus(it,gw,code,deepDevPlat=deep) }
+            val billing=try { cloudWaterApi.checkBilling(used,gw) } catch(e:CancellationException) { throw e } catch(e:CampusSessionExpiredException) { throw e } catch(_:Exception) { null }
+            val current=_state.value
+            if(!current.campus.sameCardSession(used) && !current.campus.sameAccountAs(used)) return@action
+            val updatedWater=if(checked.deviceCode!=current.water.cloudDeviceCode || (checked.deviceName.isNotBlank() && checked.deviceName!=current.water.cloudDeviceName)) {
+                current.water.copy(
+                    cloudDeviceCode=checked.deviceCode,
+                    cloudDeviceName=checked.deviceName.ifBlank { current.water.cloudDeviceName }
+                ).also { saveSettings(current.campus,it) }
+            } else current.water
+            _state.update {
+                it.copy(
+                    water=updatedWater,
+                    cloudWater=CloudWaterUiState(
+                        status=checked.status,
+                        billing=billing ?: it.cloudWater.billing,
+                        progress=null,
+                        lastCheckedAt=System.currentTimeMillis(),
+                        error=null
+                    )
+                )
+            }
+        } catch(e:Exception) {
+            if(e is CancellationException && e !is TimeoutCancellationException) throw e
+            _state.update { it.copy(cloudWater=it.cloudWater.copy(progress=null,error=message(e))) }
+            throw e
+        }
+    }
+    fun operateCloudWater(close:Boolean) = action("cloudWater") {
+        transactionAllowed()
+        val s=_state.value
+        val gw=s.water.cloudGatewayEnum ?: error("尚未绑定云端水表")
+        val code=s.water.cloudDeviceCode.takeIf(String::isNotBlank) ?: error("尚未绑定云端水表")
+        require(s.campus.configured) { "请先登录学校账号" }
+        _state.update { it.copy(cloudWater=it.cloudWater.copy(progress=if(close) "正在发送停水指令…" else "正在核验代扣与水表状态…",error=null)) }
+        try {
+            val (used,result)=withAutoRenew(s.campus) { c ->
+                if(!close) {
+                    val billing=cloudWaterApi.checkBilling(c,gw)
+                    _state.update { it.copy(cloudWater=it.cloudWater.copy(billing=billing)) }
+                    when(billing) {
+                        is CloudWaterBilling.WeChatAutoDebit -> {
+                            require(billing.signed) { "尚未开通微信校园代扣，请先在微信“e广工商大”热水页面完成一次签约" }
+                            require(billing.unpaidOrderCount==0) { "您有 ${billing.unpaidOrderCount} 笔代扣失败的未缴水费，请先在微信“e广工商大”补缴后再开水" }
+                        }
+                        is CloudWaterBilling.CampusBalance -> {
+                            require(billing.sufficient) { "校园卡余额不足预冻结金额（需 ¥${String.format(java.util.Locale.US, "%.2f", billing.freezeYuan)}），请先充值" }
+                        }
+                    }
+                    val preCheck=cloudWaterApi.checkStatus(c,gw,code,deepDevPlat=false)
+                    _state.update { it.copy(cloudWater=it.cloudWater.copy(status=preCheck.status,lastCheckedAt=System.currentTimeMillis())) }
+                    when(preCheck.status) {
+                        CloudWaterStatus.OFFLINE -> error("水表当前离线，请检查宿舍水表供电后重试")
+                        CloudWaterStatus.BUSY -> error("水表当前已处于使用中，如需停水请点击停止放水")
+                        CloudWaterStatus.DEVICE_BUSY -> error("水表当前正忙，请稍候刷新重试")
+                        CloudWaterStatus.FREE, CloudWaterStatus.UNKNOWN -> Unit
+                    }
+                    cloudWaterApi.openWater(c,gw,code) { tip ->
+                        _state.update { it.copy(cloudWater=it.cloudWater.copy(progress=tip)) }
+                    }
+                } else {
+                    cloudWaterApi.closeWater(c,gw,code) { tip ->
+                        _state.update { it.copy(cloudWater=it.cloudWater.copy(progress=tip)) }
+                    }
+                }
+            }
+            val current=_state.value
+            if(!current.campus.sameCardSession(used) && !current.campus.sameAccountAs(used)) return@action
+            _state.update {
+                it.copy(
+                    cloudWater=it.cloudWater.copy(
+                        status=result.status,
+                        progress=null,
+                        lastCheckedAt=System.currentTimeMillis(),
+                        error=null
+                    ),
+                    message=if(close) "已停止用水，费用会自动结算" else "水表已出水，可以开始洗澡"
+                )
+            }
+        } catch(e:Exception) {
+            if(e is CancellationException && e !is TimeoutCancellationException) throw e
+            _state.update { it.copy(cloudWater=it.cloudWater.copy(progress=null,error=message(e))) }
+            throw e
+        }
+    }
+    fun clearCloudWaterBinding() = action("saveDorm") {
+        transactionAllowed()
+        val s=_state.value
+        val nextWater=s.water.copy(cloudGateway="",cloudDeviceCode="",cloudDeviceName="")
+        saveSettings(s.campus,nextWater)
+        _state.update { it.copy(water=nextWater,cloudWater=CloudWaterUiState(),message="已切换回蓝牙水控模式") }
+    }
     fun sendCode(phone:String) = action("sms") { laundryApi.sendCode(phone); notice("验证码已发送，请查看本人短信") }
     fun loginLaundry(phone:String,code:String) = action("laundryLogin") {
         transactionAllowed(); val s=_state.value; check(!s.transactionBusy && !s.unresolvedLaundry) { "请先完成或核对当前洗衣订单" }

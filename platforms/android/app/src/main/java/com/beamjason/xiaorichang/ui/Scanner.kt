@@ -45,7 +45,8 @@ fun BarcodeCamera(
     onError:(String)->Unit,
     onPickPhoto:(()->Unit)?=null,
     notice:String?=null,
-    onDismissNotice:(()->Unit)?=null
+    onDismissNotice:(()->Unit)?=null,
+    prompt:String="对准 U净机身二维码"
 ) {
     val context=LocalContext.current;val owner=LocalLifecycleOwner.current
     val preview=remember(context){PreviewView(context)}
@@ -77,7 +78,7 @@ fun BarcodeCamera(
             horizontalAlignment=Alignment.CenterHorizontally
         ) {
             Surface(color=Color.Black.copy(alpha=.65f),contentColor=Color.White,shape=MaterialTheme.shapes.medium) {
-                Row(Modifier.padding(12.dp),verticalAlignment=Alignment.CenterVertically){Text("对准 U净机身二维码",Modifier.weight(1f));TextButton(onClose){Text("返回",color=Color.White)}}
+                Row(Modifier.padding(12.dp),verticalAlignment=Alignment.CenterVertically){Text(prompt,Modifier.weight(1f));TextButton(onClose){Text("返回",color=Color.White)}}
             }
             if(!notice.isNullOrBlank()) {
                 Surface(color=Color.Black.copy(alpha=.82f),contentColor=Color.White,shape=RoundedCornerShape(12.dp)) {
@@ -110,7 +111,27 @@ fun BarcodeCamera(
  * Decodes QR codes from a user-selected image [uri] using the bundled offline ML Kit model.
  * Downsamples oversized photos before inference to keep memory usage bounded.
  */
-suspend fun scanQrCodesFromImage(context: Context, uri: Uri): WasherPhotoCodes = withContext(Dispatchers.IO) {
+suspend fun scanQrCodesFromImage(context: Context, uri: Uri): WasherPhotoCodes {
+    val rawValues = decodeRawQrValuesFromImage(context, uri)
+    return WasherPhotoCodes.fromPayloads(rawValues)
+}
+
+/**
+ * Decodes raw QR code strings from a user-selected image [uri] using the bundled offline ML Kit model.
+ * Suitable for general QR scanning (e.g. cloud water meter codes) as well as washer QR codes.
+ */
+suspend fun scanSingleQrCodeFromImage(context: Context, uri: Uri): String {
+    val distinct = decodeRawQrValuesFromImage(context, uri)
+        .mapNotNull { it?.trim()?.takeIf(String::isNotBlank) }
+        .distinct()
+    return when (distinct.size) {
+        0 -> error("这张照片里没有识别到二维码，请换一张清晰的二维码照片")
+        1 -> distinct.single()
+        else -> error("照片里包含多个二维码，请裁剪后只保留水表二维码重试")
+    }
+}
+
+private suspend fun decodeRawQrValuesFromImage(context: Context, uri: Uri): List<String?> = withContext(Dispatchers.IO) {
     val appContext = context.applicationContext
     var recycledBitmap: Bitmap? = null
     val image = try {
@@ -158,7 +179,7 @@ suspend fun scanQrCodesFromImage(context: Context, uri: Uri): WasherPhotoCodes =
                 .addOnCanceledListener { if (cont.isActive) cont.cancel() }
                 .addOnCompleteListener { releaseResources() }
         }
-        WasherPhotoCodes.fromPayloads(barcodes.map { it.rawValue })
+        barcodes.map { it.rawValue }
     } finally {
         if (!handedToTask) releaseResources()
     }
