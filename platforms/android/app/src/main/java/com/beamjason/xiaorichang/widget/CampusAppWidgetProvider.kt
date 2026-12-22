@@ -216,7 +216,7 @@ class CampusAppWidgetProvider : AppWidgetProvider() {
             val rootRoute = when (snap.freshness) {
                 WidgetFreshness.NEVER -> "setup"
                 WidgetFreshness.EXPIRED -> "login"
-                else -> ""
+                else -> "campus"
             }
             views.setOnClickPendingIntent(R.id.widget_root, launchPendingIntent(context, 101, rootRoute))
             views.setOnClickPendingIntent(

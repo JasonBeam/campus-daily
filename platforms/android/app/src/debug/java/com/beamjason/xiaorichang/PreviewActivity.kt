@@ -35,7 +35,33 @@ class PreviewActivity:ComponentActivity() {
         val initial=intent.getStringExtra("page") ?: "home"
         val effect=when(intent.getStringExtra("glass")){"solid"->GlassMode.SOLID;"frosted"->GlassMode.FROSTED;else->glassMode(this,true)}
         val refined=intent.getBooleanExtra("refined",true)
-        setContent {NativeTheme(dark){PreviewLayout(initial,effect,refined)}}
+        setContent {
+            if (initial in setOf("warm-home", "warm-water", "warm-water-running")) {
+                NativeTheme(dark, AppTheme.WARM) {
+                    val home = initial == "warm-home"
+                    val state = remember {
+                        val fixture = warmHomeFixture()
+                        if (initial == "warm-water-running") {
+                            fixture.copy(waterSession = fixture.waterSession?.copy(
+                                stage = ShowerStage.ACTIVE,
+                                endedAt = null,
+                                payFen = null,
+                                startedAt = System.currentTimeMillis() - 8 * 60_000L
+                            ))
+                        } else fixture
+                    }
+                    Scaffold(
+                        contentWindowInsets = WindowInsets.safeDrawing,
+                        topBar = { if (!home) CampusHeader("热水洗澡", back = { finish() }) }
+                    ) { padding ->
+                        if (home) WarmHomeScreen(state, padding, navigate = {}, refresh = {}, openShower = {})
+                        else WarmShowerScreen(state, padding, navigate = {}, operate = {}, inspectBle = {}, reviewBle = {}, refreshCloud = {}, clearCloud = {})
+                    }
+                }
+            } else {
+                NativeTheme(dark) { PreviewLayout(initial, effect, refined) }
+            }
+        }
     }
 }
 
@@ -79,6 +105,31 @@ fun previewFixture(running:Boolean=false):CampusUiState {
         cache=BalanceCache(c.owner,"36.80",now,PowerMeter("demo","1栋301","42.6","23.43","3.2",""),now),
         waterSession=ShowerSession(ShowerStage.SETTLED,"demo","demo",payFen=128,endedAt=now),
         checkout=CheckoutRecord("demo","demo-washer",1,"普通洗",190,stage=if(running)CheckoutStage.CREATED else CheckoutStage.COMPLETED,orderId="demo-order",order=order,updatedAt=now),storageIssue=false)
+}
+
+private fun warmHomeFixture(): CampusUiState {
+    val original = previewFixture()
+    val now = System.currentTimeMillis()
+    val records = listOf(213, 145, 88, 208).mapIndexed { index, amount ->
+        val at = SchoolCalendar.addDays(now, -index - 2) + 20 * 3_600_000L
+        val day = SchoolCalendar.dayString(at)
+        CardDay(day, SchoolCalendar.weekday(at), listOf(
+            CardDayItem("sample-$index", "热水", "", CardRecordKind.SHOWER, CardFlow.MONEY_OUT, amount, false, at)
+        ), amount)
+    }
+    return original.copy(
+        campus = original.campus.copy(dorm = "示例宿舍"),
+        account = null,
+        washer = null,
+        washers = emptyList(),
+        checkout = null,
+        cache = original.cache.copy(card = "-18.42", power = original.cache.power?.copy(remaining = "47.7", yesterday = "4.2")),
+        cardRecords = CardRecordsUiState(
+            hasLoaded = true,
+            days = records,
+            yesterdaySpend = CardDaySpend(SchoolCalendar.dayString(SchoolCalendar.addDays(now, -1)), 0)
+        )
+    )
 }
 
 fun matchedDormFixture():CampusUiState {

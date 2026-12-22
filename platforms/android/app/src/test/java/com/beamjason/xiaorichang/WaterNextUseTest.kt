@@ -90,4 +90,39 @@ class WaterNextUseTest {
         assertTrue(failure?.message?.contains("学校仍有未完成热水订单")==true)
         assertTrue(runCatching{WaterProvider.decodeResponse("""{"code":true,"data":{}}""".toByteArray())}.isFailure)
     }
+    @Test fun manualSettleHandlesSelfClosedMeterSavedConsumptionAndRefusesActive()=runBlocking {
+        // 1) Self-closed meter returns idle 0x55 frame -> persists consumption and settles
+        val s1=Store();val r1=Radio();val p1=Service(s1)
+        s1.current=ShowerSession(ShowerStage.ACTIVE,profile.machineId,"radio",authorizationId="00112233",stateReviewRequired=true)
+        r1.replies+=idle
+        val c1=WaterController(r1,p1,s1)
+        val receipt1=c1.manualSettle(profile)
+        assertEquals(1L,receipt1.payFen);assertEquals(ShowerStage.SETTLED,s1.current?.stage);assertFalse(s1.current!!.stateReviewRequired)
+        assertEquals(1,p1.settlements);assertEquals(1,r1.writes.size)
+
+        // 2) Active meter (0xA5) is refused without sending close or settle
+        val s2=Store();val r2=Radio();val p2=Service(s2)
+        s2.current=ShowerSession(ShowerStage.ACTIVE,profile.machineId,"radio",authorizationId="00112233",stateReviewRequired=true)
+        r2.replies+=byteArrayOf(0xA5.toByte())
+        val c2=WaterController(r2,p2,s2)
+        assertTrue(runCatching{c2.manualSettle(profile)}.isFailure)
+        assertEquals(0,p2.settlements);assertEquals(ShowerStage.ACTIVE,s2.current?.stage)
+
+        // 3) Saved SETTLEMENT_PENDING consumption retries without touching Bluetooth
+        val s3=Store();val r3=Radio();val p3=Service(s3)
+        val encoded=java.util.Base64.getEncoder().encodeToString(idle)
+        s3.current=ShowerSession(ShowerStage.SETTLEMENT_PENDING,profile.machineId,"radio",consumption=encoded)
+        val c3=WaterController(r3,p3,s3)
+        val receipt3=c3.manualSettle(profile)
+        assertEquals(1L,receipt3.payFen);assertEquals(ShowerStage.SETTLED,s3.current?.stage)
+        assertTrue(r3.writes.isEmpty());assertEquals(1,p3.settlements)
+
+        // 4) markManuallyClosed archives old record and clears stuck lock
+        val s4=Store();val r4=Radio();val p4=Service(s4)
+        val old=ShowerSession(ShowerStage.ACTIVE,profile.machineId,"radio",stateReviewRequired=true)
+        s4.current=old
+        val c4=WaterController(r4,p4,s4)
+        c4.markManuallyClosed()
+        assertEquals(listOf(old),s4.history);assertEquals(ShowerStage.SETTLED,s4.current?.stage);assertNull(s4.current?.payFen)
+    }
 }

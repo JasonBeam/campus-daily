@@ -125,7 +125,9 @@ fun HomeScreen(
     RefreshablePage(
         isRefreshing=s.busy.any {it in setOf("card","power","orderRefresh")},
         onRefresh=refresh,
-        padding=padding
+        padding=padding,
+        spacing=14.dp,
+        top=4.dp
     ) {
             NativeText(s.campus.dorm.ifBlank { s.campus.bleMeterName.ifBlank { "尚未选择宿舍" } },style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
             Group(padding=PaddingValues(start=16.dp,end=16.dp,top=6.dp,bottom=16.dp),spacing=16.dp) {
@@ -247,8 +249,12 @@ fun WaterScreen(
     inspect:()->Unit={},
     review:()->Unit={},
     operate:(Boolean)->Unit,
+    manualSettle:()->Unit={},
+    dismissBle:()->Unit={},
     cloudRefresh:(()->Unit)?=null,
     cloudOperate:((Boolean)->Unit)?=null,
+    cloudForceClose:(()->Unit)?=null,
+    cloudConfirmStopped:(()->Unit)?=null,
     cloudScan:(()->Unit)?=null,
     cloudPickPhoto:(()->Unit)?=null,
     cloudBind:((String)->Unit)?=null,
@@ -262,6 +268,8 @@ fun WaterScreen(
             navigate=navigate,
             onRefresh={ cloudRefresh?.invoke() },
             onOperate={ close -> cloudOperate?.invoke(close) },
+            onForceClose={ cloudForceClose?.invoke() },
+            onConfirmStopped={ cloudConfirmStopped?.invoke() },
             onScan={ cloudScan?.invoke() },
             onPickPhoto={ cloudPickPhoto?.invoke() },
             onBind={ code -> cloudBind?.invoke(code) },
@@ -273,7 +281,11 @@ fun WaterScreen(
     val stage=s.waterSession?.stage
     val finish=stage in setOf(ShowerStage.ACTIVE,ShowerStage.AUTHORIZATION_WRITE_PENDING) && s.waterSession?.stateReviewRequired!=true && s.waterSession?.waitingForRelease!=true
     val start=stage==null || stage==ShowerStage.SETTLED
+    val hasSavedConsumption=stage==ShowerStage.SETTLEMENT_PENDING && !s.waterSession?.consumption.isNullOrBlank()
+    val canManualSettle=!start && (hasSavedConsumption || stage in setOf(ShowerStage.ACTIVE,ShowerStage.AUTHORIZATION_WRITE_PENDING,ShowerStage.CLOSE_WRITE_PENDING))
     var expanded by rememberSaveable {mutableStateOf(false)}
+    var confirmManualSettle by rememberSaveable {mutableStateOf(false)}
+    var confirmDismiss by rememberSaveable {mutableStateOf(false)}
     Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
         Page(modifier=Modifier.weight(1f),spacing=24.dp) {
             Row {NativeText("宿舍热水",Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant);NativeText(s.water.room.ifBlank {s.campus.dorm},style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)}
@@ -318,7 +330,13 @@ fun WaterScreen(
                 }
             }
             if(!start) {
+                if(canManualSettle) {
+                    OutlinedButton({ if(hasSavedConsumption) manualSettle() else confirmManualSettle=true },enabled=!s.storageIssue && !s.transactionBusy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) {
+                        NativeText(if(hasSavedConsumption)"重试提交结算" else "水表已自关？手动结算本次用水")
+                    }
+                }
                 OutlinedButton({operate(false)},enabled=!s.storageIssue && !s.transactionBusy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) {NativeText("已按机身键停水？开始下一次洗澡")}
+                TextButton({confirmDismiss=true},enabled=!s.storageIssue && !s.transactionBusy,modifier=Modifier.fillMaxWidth()) {NativeText("确认已停水，手动结束本次记录")}
                 Hint("先检查水控是否可用，再向学校申请本次授权。上一笔费用记录会保留，到账以学校为准。")
             }
             if(s.pendingWaterHistory>0)Hint("已保留 ${s.pendingWaterHistory} 笔费用待核对记录，可到学校官方热水消费明细核对。")
@@ -329,6 +347,8 @@ fun WaterScreen(
             Hint(if(finish)"结算完成前，请留在水控附近。" else "授权后，按水控上的出水键。")
         }
     }
+    if(confirmManualSettle) AlertDialog(onDismissRequest={confirmManualSettle=false},title={NativeText("手动结算本次用水？")},text={NativeText("将连接本宿舍水控读取当前状态并向学校提交结算；如果水控仍显示「使用中」，将不会误操作。")},confirmButton={TextButton({confirmManualSettle=false;manualSettle()}){NativeText("确认结算")}},dismissButton={TextButton({confirmManualSettle=false}){NativeText("取消")}})
+    if(confirmDismiss) AlertDialog(onDismissRequest={confirmDismiss=false},title={NativeText("手动结束本次记录？")},text={NativeText("旧记录会安全归档保留在历史中，仅解除待核对拦截，实际扣费以校园卡记录为准。")},confirmButton={TextButton({confirmDismiss=false;dismissBle()}){NativeText("确认结束")}},dismissButton={TextButton({confirmDismiss=false}){NativeText("取消")}})
 }
 
 @Composable
@@ -338,6 +358,8 @@ private fun CloudWaterScreenContent(
     navigate: (String) -> Unit,
     onRefresh: () -> Unit,
     onOperate: (Boolean) -> Unit,
+    onForceClose: () -> Unit,
+    onConfirmStopped: () -> Unit,
     onScan: () -> Unit,
     onPickPhoto: () -> Unit,
     onBind: (String) -> Unit,
@@ -479,6 +501,15 @@ private fun CloudWaterScreenContent(
                     }
                     TextButton(onClear, enabled = !busy && !pending && !isUsing, modifier = Modifier.fillMaxWidth()) {
                         NativeText("切换热水类型")
+                    }
+                    if (pending) {
+                        HorizontalDivider()
+                        OutlinedButton(onForceClose, enabled = !busy && !s.storageIssue && s.campus.configured, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                            NativeText("手动停水并结算")
+                        }
+                        TextButton(onConfirmStopped, enabled = !busy && !s.storageIssue, modifier = Modifier.fillMaxWidth()) {
+                            NativeText("水表已关？手动结束本次记录")
+                        }
                     }
                 }
             }

@@ -54,16 +54,50 @@ internal fun resolveGlassMode(sdk:Int,enabled:Boolean,lowRam:Boolean,powerSave:B
 fun CampusHeader(title:String,large:Boolean=false,back:(()->Unit)?=null,settings:(()->Unit)?=null,refresh:(()->Unit)?=null) {
     val top=LocalPreviewSafeTop.current
     val safe=if(top!=null)Modifier.padding(top=top)else Modifier.windowInsetsPadding(WindowInsets.statusBars.only(WindowInsetsSides.Top+WindowInsetsSides.Horizontal))
-    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).then(safe)) {
-        Box(Modifier.fillMaxWidth().height(54.dp)) {
-            if(back!=null)ChromeButton(back,Modifier.padding(start=20.dp),false){Icon(CampusSymbols.ChevronBack,"返回",tint=MaterialTheme.colorScheme.onSurface,modifier=Modifier.size(27.dp))}
-            if(!large)Box(Modifier.fillMaxWidth().height(44.dp),contentAlignment=Alignment.Center){NativeText(title,fontSize=17.sp,lineHeight=22.sp,fontWeight=FontWeight.SemiBold)}
-            val action=refresh ?: settings
-            if(action!=null)ChromeButton(action,Modifier.align(Alignment.TopEnd).padding(end=20.dp),true){
-                Icon(if(refresh!=null)Icons.Default.Refresh else CampusSymbols.Tune,if(refresh!=null)"刷新洗衣机" else "设备与设置",tint=MaterialTheme.colorScheme.primary,modifier=Modifier.size(25.dp))
+    Column(Modifier.fillMaxWidth().then(safe)) {
+        if (large) {
+            Row(
+                Modifier.fillMaxWidth().height(56.dp).padding(start = 16.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                NativeText(
+                    title,
+                    modifier = Modifier.weight(1f),
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                val action = refresh ?: settings
+                if (action != null) {
+                    IconButton(onClick = action) {
+                        Icon(
+                            if (refresh != null) Icons.Default.Refresh else Icons.Filled.Tune,
+                            if (refresh != null) "刷新洗衣机" else "设备与设置",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+        } else {
+            Box(Modifier.fillMaxWidth().height(56.dp)) {
+                if (back != null) ChromeButton(back, Modifier.padding(start = 20.dp).align(Alignment.CenterStart), false) {
+                    Icon(CampusSymbols.ChevronBack, "返回", tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(27.dp))
+                }
+                Box(Modifier.fillMaxWidth().height(56.dp), contentAlignment = Alignment.Center) {
+                    NativeText(title, fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
+                }
+                val action = refresh ?: settings
+                if (action != null) {
+                    IconButton(onClick = action, modifier = Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)) {
+                        Icon(
+                            if (refresh != null) Icons.Default.Refresh else Icons.Filled.Tune,
+                            if (refresh != null) "刷新洗衣机" else "设备与设置",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
             }
         }
-        if(large)Box(Modifier.fillMaxWidth().heightIn(min=52.dp).padding(start=20.dp,end=20.dp,top=4.dp,bottom=7.dp)){NativeText(title,style=MaterialTheme.typography.headlineLarge)}
     }
 }
 

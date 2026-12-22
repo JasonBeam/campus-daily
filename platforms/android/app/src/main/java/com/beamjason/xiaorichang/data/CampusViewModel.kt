@@ -37,9 +37,11 @@ data class CardRecordsUiState(
     val span: SpendSpan = SpendSpan.WEEK,
     val includedCategories: Set<CardRecordKind> = SpendCategories.defaultIncluded,
     val stats: SpendStats? = null,
-    val statsLoading: Boolean = false
+    val statsLoading: Boolean = false,
+    val yesterdaySpend: CardDaySpend? = null
 )
 private const val CLOUD_WATER_PENDING = "cloud-water.pending"
+private const val CLOUD_WATER_CLOCK = "cloud-water.clock"
 
 data class CloudWaterUiState(
     val status: CloudWaterStatus? = null,
@@ -48,7 +50,8 @@ data class CloudWaterUiState(
     val lastCheckedAt: Long = 0,
     val error: String? = null,
     val needsCampusLogin: Boolean = false,
-    val statusUnconfirmed: Boolean = false
+    val statusUnconfirmed: Boolean = false,
+    val startedAt: Long? = null
 )
 data class CampusUiState(val campus:CampusConfig=CampusConfig(),val water:WaterSettings=WaterSettings(),val account:UjingAccount?=null,
     val washers:List<SavedWasher> = emptyList(),val selectedWasher:String?=null,val washer:WasherSnapshot?=null,val cache:BalanceCache=BalanceCache(),
@@ -161,6 +164,11 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                 savedWater
             }
         }
+        val cloudStartedAt=runCatching {
+            secure.get(CLOUD_WATER_CLOCK)?.let {
+                CloudShowerClock.read(JSONObject(it.toString(Charsets.UTF_8))).startFor(campus,water)
+            }
+        }.getOrNull()
         val account=parse("ujing.account",::readAccount)
         val washers=parse("ujing.washers") { j -> val rows=j.getJSONArray("items"); require(rows.length()<=100); (0 until rows.length()).map { SavedWasher.read(rows.getJSONObject(it)) } } ?: emptyList()
         val loadedCache=parse("campus.balance-cache",BalanceCache::read)?.takeIf { it.owner==campus.owner } ?: BalanceCache(owner=campus.owner)
@@ -174,7 +182,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
             storageIssue=startupError || waterController.blocked,
             message=if(startupError || waterController.blocked) "本机加密记录读取失败，请保留 App 数据并联系开发者核对，暂不可进行交易" else null,
             cardRecords=CardRecordsUiState(span=loadSavedSpan(),includedCategories=loadSavedIncludedCategories()),
-            cloudWater=CloudWaterUiState(statusUnconfirmed=pendingCloudWater!=null))
+            cloudWater=CloudWaterUiState(statusUnconfirmed=pendingCloudWater!=null,startedAt=cloudStartedAt))
     }
     private fun loadSavedSpan():SpendSpan = SpendSpan.fromRaw(recordsPrefs.getString("records.statsSpan",null))
     private fun loadSavedIncludedCategories():Set<CardRecordKind> {
@@ -391,6 +399,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
             )
         } else oldWater
         saveSettings(next,water)
+        if(clearCloud) clearCloudShowerClock()
         if(changed || !old.sameCardSession(next)) clearCardRecordsSession(resetPrefs=changed)
         _state.update { it.copy(campus=next,water=water,waterInspection=null,cloudWater=if(clearCloud) CloudWaterUiState() else it.cloudWater.copy(error=null,needsCampusLogin=false),schoolAccount=account,loginError=null,loginBlock=null,
             cache=if(changed) BalanceCache(owner=next.owner,cardOwner=next.cardOwner) else {
@@ -449,7 +458,9 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
             cloudDeviceName=if(platformOnly || validCloudCode.isBlank()) "" else w.cloudDeviceName.trim().take(64).filterNot(Char::isISOControl)
         )
         if(safe.machineId.isNotBlank()) safe.profile().validate()
-        saveSettings(_state.value.campus,safe); _state.update { it.copy(water=safe,dormSetup=DormSetup(),waterInspection=null,cloudWater=CloudWaterUiState(),message="热水配置已导入，可继续选择自己的宿舍") }
+        saveSettings(_state.value.campus,safe)
+        clearCloudShowerClock()
+        _state.update { it.copy(water=safe,dormSetup=DormSetup(),waterInspection=null,cloudWater=CloudWaterUiState(),message="热水配置已导入，可继续选择自己的宿舍") }
     }
     fun loadDorm() = action("dorm") {
         require(_state.value.campus.configured) { "请先登录学校账号" }
@@ -646,6 +657,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         // after it succeeds can only discard cached balances, not leave a
         // newly saved controller hidden behind stale in-memory settings.
         write("campus.balance-cache",cache.json());saveSettings(c,water)
+        clearCloudShowerClock()
         _state.update { it.copy(water=water,campus=c,cache=cache,waterInspection=null,cloudWater=CloudWaterUiState(),message=if(water.address!=null) "宿舍和已核对水控已保存" else "宿舍已保存，首次开始时会读取并核对水控编号") }
         onSaved()
     }
@@ -868,6 +880,25 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         _state.update { it.copy(campus=updatedCampus,cache=next,cardError=null,schoolAccount=sessionRenewer.savedAccount()) }
         ShowerBalanceGate.requirePositive(read.balance)
     }
+    fun manualSettleWater() = action("water") {
+        _state.update { it.copy(waterError=null) }
+        transactionAllowed(); check(!_state.value.busy.contains("verify"))
+        val w=_state.value.water; require(w.configured) { "请先选择宿舍和水控" }
+        check(w.access==null){"请登录学校账号并重新匹配宿舍，更新热水连接"}
+        try {
+            val receipt=waterController.manualSettle(w.profile())
+            val fee=receipt.yuan?.let { "（¥$it）" }.orEmpty()
+            notice("手动结算已完成$fee")
+        } finally { _state.update { it.copy(waterSession=waterController.session,pendingWaterHistory=waterController.archivedSessions.size) } }
+    }
+    fun dismissUnresolvedWater() = action("water") {
+        _state.update { it.copy(waterError=null) }
+        transactionAllowed(); check(!_state.value.busy.contains("verify"))
+        try {
+            waterController.markManuallyClosed()
+            notice("已归档旧记录并结束本次用水，实际扣费以校园卡为准")
+        } finally { _state.update { it.copy(waterSession=waterController.session,pendingWaterHistory=waterController.archivedSessions.size) } }
+    }
     fun reviewWater() = action("water") {
         transactionAllowed();check("verify" !in _state.value.busy){"正在核对设备，请稍候"}
         val water=_state.value.water;require(water.configured && water.access==null){"请先完成本人宿舍配置"}
@@ -912,11 +943,13 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                     ?: if(sameMeter) current.water.cloudDeviceName else ""
             )
             saveSettings(current.campus,nextWater)
+            val startedAt=reconcileCloudShowerClock(current,nextWater,checked?.status,sameMeter)
             _state.update {
                 it.copy(
                     water=nextWater,
                     cloudWater=CloudWaterUiState(
                         status=checked?.status,
+                        startedAt=startedAt,
                         billing=billing,
                         progress=null,
                         lastCheckedAt=if(checked!=null) System.currentTimeMillis() else 0L,
@@ -956,11 +989,14 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                 cloudDeviceName=outcome.deviceName
             )
             saveSettings(current.campus,nextWater)
+            val sameMeter=current.water.cloudGatewayEnum==outcome.gateway && current.water.cloudDeviceCode==outcome.deviceCode
+            val startedAt=reconcileCloudShowerClock(current,nextWater,outcome.status,sameMeter)
             _state.update {
                 it.copy(
                     water=nextWater,
                     cloudWater=CloudWaterUiState(
                         status=outcome.status,
+                        startedAt=startedAt,
                         billing=billing,
                         progress=null,
                         lastCheckedAt=System.currentTimeMillis(),
@@ -981,7 +1017,33 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
             water.cloudGateway == started.water.cloudGateway &&
             water.cloudDeviceCode == started.water.cloudDeviceCode
 
-    fun refreshCloudWater(deep:Boolean=false) = action("cloudWater") {
+    // The display clock is independent of the command journal and never blocks stopping water.
+    private fun clearCloudShowerClock() {
+        runCatching { secure.remove(CLOUD_WATER_CLOCK) }
+    }
+
+    private fun saveCloudShowerClock(campus:CampusConfig, water:WaterSettings, startedAt:Long) {
+        val gateway=water.cloudGatewayEnum ?: return
+        val binding=PendingCloudWaterStatus(campus,gateway,water.cloudDeviceCode)
+        runCatching { write(CLOUD_WATER_CLOCK,CloudShowerClock(binding,startedAt).json()) }
+    }
+
+    private fun reconcileCloudShowerClock(
+        current:CampusUiState,
+        water:WaterSettings,
+        status:CloudWaterStatus?,
+        sameMeter:Boolean
+    ):Long? {
+        if(!sameMeter || status==CloudWaterStatus.FREE) {
+            if(current.cloudWater.startedAt!=null) clearCloudShowerClock()
+            return null
+        }
+        val existing=current.cloudWater.startedAt ?: return null
+        if(water.cloudDeviceCode!=current.water.cloudDeviceCode) saveCloudShowerClock(current.campus,water,existing)
+        return existing
+    }
+
+    fun refreshCloudWater(deep:Boolean=false,includeBilling:Boolean=true) = action("cloudWater") {
         transactionAllowed()
         val s=_state.value
         val gw=s.water.cloudGatewayEnum ?: error("尚未绑定云端水表")
@@ -993,7 +1055,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         try {
             val (used,checked)=withAutoRenew(s.campus) { cloudWaterApi.checkStatus(it,gw,code,deepDevPlat=deep) }
             // Status recovery must still complete if the optional billing service is unavailable.
-            val billing=if(pending) null else try {
+            val billing=if(pending || !includeBilling) null else try {
                 withAutoRenew(used) { cloudWaterApi.checkBilling(it,gw) }.second
             } catch(e:CancellationException) {
                 throw e
@@ -1011,6 +1073,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
             )
             if(updatedWater!=current.water || pending && !stillPending) saveSettings(current.campus,updatedWater)
             if(pending && !stillPending) secure.remove(CLOUD_WATER_PENDING)
+            val startedAt=reconcileCloudShowerClock(current,updatedWater,checked.status,sameMeter=true)
             _state.update {
                 it.copy(
                     water=updatedWater,
@@ -1018,7 +1081,8 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                         status=checked.status,
                         billing=billing ?: it.cloudWater.billing,
                         lastCheckedAt=System.currentTimeMillis(),
-                        statusUnconfirmed=stillPending
+                        statusUnconfirmed=stillPending,
+                        startedAt=startedAt
                     )
                 )
             }
@@ -1029,13 +1093,13 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         }
     }
 
-    fun operateCloudWater(close:Boolean) = action("cloudWater") {
+    fun operateCloudWater(close:Boolean,forceWhenUnconfirmed:Boolean=false) = action("cloudWater") {
         transactionAllowed()
         val s=_state.value
         val gw=s.water.cloudGatewayEnum ?: error("尚未绑定云端水表")
         val code=s.water.cloudDeviceCode.takeIf(String::isNotBlank) ?: error("尚未绑定云端水表")
         require(s.campus.configured) { "请先登录学校账号" }
-        check(!s.cloudWater.statusUnconfirmed) { "请先核对当前水表状态" }
+        check(forceWhenUnconfirmed || !s.cloudWater.statusUnconfirmed) { "请先核对当前水表状态" }
         _state.update { it.copy(cloudWater=it.cloudWater.copy(progress=if(close) "正在发送停水指令…" else "正在核验代扣与水表状态…",error=null,needsCampusLogin=false)) }
         try {
             val used=if(close) s.campus else withAutoRenew(s.campus) { c ->
@@ -1080,13 +1144,26 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
             val expected=if(close) CloudWaterStatus.FREE else CloudWaterStatus.BUSY
             val confirmed=result.status==expected
             if(confirmed) secure.remove(CLOUD_WATER_PENDING)
+            val now=System.currentTimeMillis()
+            val startedAt=when {
+                !confirmed -> current.cloudWater.startedAt
+                close -> {
+                    clearCloudShowerClock()
+                    null
+                }
+                else -> {
+                    saveCloudShowerClock(current.campus,current.water,now)
+                    now
+                }
+            }
             _state.update {
                 it.copy(
                     cloudWater=it.cloudWater.copy(
                         status=result.status,
                         statusUnconfirmed=!confirmed,
                         progress=null,
-                        lastCheckedAt=System.currentTimeMillis(),
+                        lastCheckedAt=now,
+                        startedAt=startedAt,
                         error=if(confirmed) null else "操作结果待确认，请刷新并核对现场出水情况"
                     ),
                     message=when {
@@ -1103,6 +1180,26 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         }
     }
 
+    fun confirmCloudWaterStopped() = action("cloudWater") {
+        transactionAllowed()
+        val s=_state.value
+        check("cloudWater" !in s.busy) { "正在联系水表，请稍候" }
+        secure.remove(CLOUD_WATER_PENDING)
+        clearCloudShowerClock()
+        _state.update {
+            it.copy(
+                cloudWater=it.cloudWater.copy(
+                    status=CloudWaterStatus.FREE,
+                    statusUnconfirmed=false,
+                    progress=null,
+                    error=null,
+                    startedAt=null,
+                    lastCheckedAt=System.currentTimeMillis()
+                ),
+                message="已确认停水并结束本次记录，实际扣费以官方账单为准"
+            )
+        }
+    }
     fun clearCloudWaterBinding(onCleared:()->Unit={}) = action("saveDorm") {
         transactionAllowed()
         val s=_state.value
@@ -1110,6 +1207,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         check(s.cloudWater.status?.isUsing != true) { "当前水表正在出水，请先停水后再切换" }
         val nextWater=s.water.copy(cloudGateway="",cloudDeviceCode="",cloudDeviceName="")
         saveSettings(s.campus,nextWater)
+        clearCloudShowerClock()
         _state.update { it.copy(water=nextWater,cloudWater=CloudWaterUiState(),message="已清除云端水表绑定，可重新选择热水类型") }
         onCleared()
     }
@@ -1205,6 +1303,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                         hasLoaded=true,
                         error=firstLoad.failure?.let(::message),
                         days=CardDays.groups(history,now),
+                        yesterdaySpend=CardDays.yesterdaySpend(history,now),
                         reachedEnd=history.reachedEnd,
                         stats=initialStats,
                         statsLoading=needMoreForStats
@@ -1220,7 +1319,8 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                     val curState=_state.value.cardRecords
                     _state.update {
                         it.copy(cardRecords=curState.copy(
-                            days=CardDays.groups(history,System.currentTimeMillis()),
+                            days=CardDays.groups(history,now),
+                            yesterdaySpend=CardDays.yesterdaySpend(history,now),
                             reachedEnd=history.reachedEnd,
                             stats=computeStats(history,curState.span,curState.includedCategories),
                             statsLoading=false,
@@ -1254,10 +1354,12 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                 if(!_state.value.campus.sameCardSession(usedCampus) && !_state.value.campus.sameAccountAs(usedCampus)) return@launch
                 cardHistory=res.history
                 val latest=_state.value.cardRecords
+                val now=System.currentTimeMillis()
                 _state.update {
                     it.copy(cardRecords=latest.copy(
                         loadingMore=false,
-                        days=CardDays.groups(res.history,System.currentTimeMillis()),
+                        days=CardDays.groups(res.history,now),
+                        yesterdaySpend=CardDays.yesterdaySpend(res.history,now),
                         reachedEnd=res.history.reachedEnd,
                         stats=computeStats(res.history,latest.span,latest.includedCategories),
                         error=res.failure?.let(::message)
@@ -1302,9 +1404,11 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
                 if(!_state.value.campus.sameCardSession(usedCampus) && !_state.value.campus.sameAccountAs(usedCampus)) return@launch
                 cardHistory=res.history
                 val latest=_state.value.cardRecords
+                val now=System.currentTimeMillis()
                 _state.update {
                     it.copy(cardRecords=latest.copy(
-                        days=CardDays.groups(res.history,System.currentTimeMillis()),
+                        days=CardDays.groups(res.history,now),
+                        yesterdaySpend=CardDays.yesterdaySpend(res.history,now),
                         reachedEnd=res.history.reachedEnd,
                         stats=computeStats(res.history,latest.span,latest.includedCategories),
                         statsLoading=false,
