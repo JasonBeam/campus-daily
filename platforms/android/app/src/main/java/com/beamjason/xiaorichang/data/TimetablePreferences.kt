@@ -39,7 +39,10 @@ data class TimetablePreferences(
     val calendarReminderEnabled: Boolean = false,
     val customFirstMonday: Long? = null,
     val showNonCurrentWeek: Boolean = false,
-    val exemptCourseNames: Set<String> = emptySet()
+    val exemptCourseNames: Set<String> = emptySet(),
+    val onboardingDone: Boolean = false,
+    val dormPromptDismissed: Boolean = false,
+    val setupBannerDismissed: Boolean = false
 ) {
     val periods get() = customPeriods ?: campus.periods
 }
@@ -69,7 +72,10 @@ class TimetablePreferencesStore(context: Context) {
             calendarReminderEnabled = json.optBoolean("calendarReminder"),
             customFirstMonday = firstMonday,
             showNonCurrentWeek = json.optBoolean("showNonCurrentWeek"),
-            exemptCourseNames = exempt
+            exemptCourseNames = exempt,
+            onboardingDone = json.optBoolean("onboardingDone"),
+            dormPromptDismissed = json.optBoolean("dormPromptDismissed"),
+            setupBannerDismissed = json.optBoolean("setupBannerDismissed")
         )
     }.getOrDefault(TimetablePreferences())
 
@@ -80,6 +86,9 @@ class TimetablePreferencesStore(context: Context) {
             .put("lead", settings.leadMinutes)
             .put("calendarReminder", settings.calendarReminderEnabled)
             .put("showNonCurrentWeek", settings.showNonCurrentWeek)
+            .put("onboardingDone", settings.onboardingDone)
+            .put("dormPromptDismissed", settings.dormPromptDismissed)
+            .put("setupBannerDismissed", settings.setupBannerDismissed)
         settings.customPeriods?.let { json.put("periods", JSONArray(it.map { p -> JSONArray(listOf(p.start, p.end)) })) }
         settings.customFirstMonday?.let { json.put("customFirstMonday", it) }
         if (settings.exemptCourseNames.isNotEmpty()) {

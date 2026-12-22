@@ -92,6 +92,7 @@ internal fun TimetableSettingsScreen(
     onClearTimetableData: () -> Unit,
     onCheckUpdate: () -> Unit,
     onOpenUpdatesPage: () -> Unit,
+    onReplayOnboarding: () -> Unit = {},
     onMessage: (String) -> Unit
 ) = TimetableStyle {
     val context = LocalContext.current
@@ -134,14 +135,19 @@ internal fun TimetableSettingsScreen(
         }
     }
 
+    val topPadding = PaddingValues(
+        start = padding.calculateStartPadding(androidx.compose.ui.unit.LayoutDirection.Ltr),
+        end = padding.calculateEndPadding(androidx.compose.ui.unit.LayoutDirection.Ltr),
+        top = padding.calculateTopPadding()
+    )
     Column(
         Modifier
             .fillMaxSize()
-            .padding(padding)
-            .consumeWindowInsets(padding)
+            .padding(topPadding)
+            .consumeWindowInsets(topPadding)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
-            .padding(top = 4.dp, bottom = 28.dp),
+            .padding(top = 4.dp, bottom = 28.dp + padding.calculateBottomPadding()),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         SettingsLabel("课前提醒")
@@ -414,6 +420,13 @@ internal fun TimetableSettingsScreen(
                     if (updateState.url != null) onOpenUpdatesPage()
                     else onCheckUpdate()
                 }
+            )
+            SettingsDivider()
+            SettingsEntry(
+                icon = Icons.Outlined.Explore,
+                title = "重新运行初始引导",
+                subtitle = "重新选择校区作息与课前提醒偏好",
+                onClick = onReplayOnboarding
             )
             SettingsDivider()
             SettingsEntry(

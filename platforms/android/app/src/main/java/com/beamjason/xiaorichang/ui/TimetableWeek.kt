@@ -24,6 +24,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.beamjason.xiaorichang.data.SchoolCalendar
@@ -40,6 +41,7 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun TimetableWeek(snapshot: TimetableSnapshot, exams: ExamsSnapshot?, periods: List<BellPeriod>, now: Long,
     showNonCurrentWeek: Boolean = false, exemptNames: Set<String> = emptySet(),
+    bottomPadding: Dp = 0.dp,
     palette: (TimetableCourse) -> TimetablePalette, openExams: () -> Unit, open: (TimetableCourse) -> Unit) {
     val current = snapshot.weekOf(now)
     val pages = rememberPagerState(initialPage = ((current ?: 1) - 1).coerceIn(0, snapshot.totalWeeks - 1)) { snapshot.totalWeeks }
@@ -78,7 +80,7 @@ internal fun TimetableWeek(snapshot: TimetableSnapshot, exams: ExamsSnapshot?, p
     HorizontalPager(state = pages, modifier = Modifier.fillMaxSize()) { page ->
         val week = page + 1
         val weekExams = exams?.items.orEmpty().filter { it.day?.let(snapshot::weekOf) == week }
-        WeekGrid(snapshot, week, weekExams, periods, now, showNonCurrentWeek, exemptNames, palette, openExams) { group ->
+        WeekGrid(snapshot, week, weekExams, periods, now, showNonCurrentWeek, exemptNames, bottomPadding, palette, openExams) { group ->
             if (group.size == 1) open(group.single()) else overlap = group
         }
     }
@@ -116,7 +118,7 @@ internal fun TimetableWeek(snapshot: TimetableSnapshot, exams: ExamsSnapshot?, p
 
 @Composable
 private fun WeekGrid(snapshot: TimetableSnapshot, week: Int, exams: List<TimetableExam>, periods: List<BellPeriod>, now: Long,
-    showNonCurrentWeek: Boolean, exemptNames: Set<String>,
+    showNonCurrentWeek: Boolean, exemptNames: Set<String>, bottomPadding: Dp,
     palette: (TimetableCourse) -> TimetablePalette, openExams: () -> Unit, open: (List<TimetableCourse>) -> Unit) {
     val courses = remember(snapshot, week, exemptNames) {
         snapshot.courses.filter { week in it.weeks && it.name !in exemptNames }
@@ -165,7 +167,7 @@ private fun WeekGrid(snapshot: TimetableSnapshot, week: Int, exams: List<Timetab
                 }
             }
         }
-        Row(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+        Row(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 24.dp + bottomPadding)) {
             Column(Modifier.width(gutter)) {
                 for (period in 1..maxPeriod) {
                     Column(Modifier.fillMaxWidth().height(rowHeight), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {

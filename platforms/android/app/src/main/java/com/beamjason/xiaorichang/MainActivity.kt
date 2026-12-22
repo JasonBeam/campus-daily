@@ -139,6 +139,9 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
     var timetableReturnPage by rememberSaveable { mutableStateOf("") }
     var examBackPage by rememberSaveable { mutableStateOf("") }
     var academicSyncRunning by rememberSaveable { mutableStateOf(false) }
+    var showOnboarding by rememberSaveable { mutableStateOf(false) }
+    var showDormPrompt by rememberSaveable { mutableStateOf(false) }
+    var pendingReminderEnable by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(timetableAccount) {
         val cached = withContext(Dispatchers.IO) {
             timetableAccount?.let { owner ->
@@ -167,10 +170,18 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
         try {
             when (kind) {
                 TimetableRequest.COURSES -> {
+                    val wasEmpty = timetable == null
                     val snapshot = withContext(Dispatchers.IO) { TimetableSnapshot.read(result).also { timetableStore.write(account, it) } }
-                    if (timetable == null && tab == CampusTab.TODAY && page.isEmpty()) chooseTab(CampusTab.WEEK)
+                    if (wasEmpty && tab == CampusTab.TODAY && page.isEmpty()) chooseTab(CampusTab.WEEK)
                     timetable = snapshot
                     vm.notice("已同步 ${snapshot.courses.size} 条排课，${snapshot.unscheduled.size} 条无固定时间课程")
+                    if (pendingReminderEnable) {
+                        pendingReminderEnable = false
+                        setTimetableReminder(true)
+                    }
+                    if (wasEmpty && !vm.state.value.water.anyWaterConfigured && !timetablePreferences.dormPromptDismissed) {
+                        showDormPrompt = true
+                    }
                 }
                 TimetableRequest.EXAMS -> {
                     val snapshot = withContext(Dispatchers.IO) { ExamsSnapshot.read(result).also { examStore.write(account, it) } }
@@ -219,6 +230,10 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
         }
     }
     fun syncTimetable() = syncAcademic(TimetableRequest.COURSES)
+    fun syncTimetableWithOnboarding() {
+        if (timetable == null && !timetablePreferences.onboardingDone) showOnboarding = true
+        else syncTimetable()
+    }
     fun syncExams() = syncAcademic(TimetableRequest.EXAMS)
     fun openExams() {
         examBackPage = if (page == "timetableSettings") page else ""
@@ -678,6 +693,7 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
                     }
                 },
                 onOpenUpdatesPage = { navigate("updates") },
+                onReplayOnboarding = { showOnboarding = true },
                 onMessage = vm::notice
             )
             "settings" -> DevicesScreen(state,padding,::navigate,remindersEnabled,updateState.url!=null,vm::unlockDebtShower,themeStore,vm::notice){vm.setAllowsDebtShower(it)}
@@ -797,13 +813,14 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
                         .onFailure { vm.notice("无法打开浏览器，请手动访问学校官网登录") }
                 },
                 onUseWebLogin={ vm.clearLoginError(); page="webLogin" },
-                onDismissError=vm::clearLoginError
+                onDismissError=vm::clearLoginError,
+                fromTimetable = page == "timetableLogin"
             )
             "webLogin"->Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(horizontal=12.dp)) {OfficialBrowser(onLogin={value->vm.acceptLogin(value){page=if(vm.state.value.water.anyWaterConfigured)"" else if(value.portalDormAddress.isNotBlank())"dorm" else "setup"}},onError=vm::notice)}
             "import"->Page(padding){Group {Text("导入一次热水配置",style=MaterialTheme.typography.titleLarge);Hint("选择开发者提供的平台配置，或你本人的 waterconfig 文件。之后通过学校账号选择自己的宿舍。");ActionButton("选择配置文件",onClick=::import)}}
             else->when(tab) {
                 CampusTab.TODAY, CampusTab.WEEK -> timetableUiState.SaveableStateProvider("timetable") {
-                    TimetableScreen(timetable, exams, timetablePreferences, tab==CampusTab.WEEK, padding, timetableError, ::syncTimetable,
+                    TimetableScreen(timetable, exams, timetablePreferences, tab==CampusTab.WEEK, padding, timetableError, ::syncTimetableWithOnboarding,
                         {chooseTab(CampusTab.WEEK)}, {page="timetableSettings"}, ::openExams,
                         onToggleExempt = { courseName ->
                             val current = timetablePreferences.exemptCourseNames
@@ -813,9 +830,25 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
                         })
                 }
                 CampusTab.CAMPUS -> if (warmHome) {
-                    WarmHomeScreen(state, padding, ::navigate, ::refreshHome, ::openWarmShower)
+                    WarmHomeScreen(
+                        state,
+                        padding,
+                        ::navigate,
+                        ::refreshHome,
+                        ::openWarmShower,
+                        showSetupBanner = !timetablePreferences.setupBannerDismissed,
+                        onDismissSetupBanner = { setTimetablePreferences(timetablePreferences.copy(setupBannerDismissed = true)) }
+                    )
                 } else {
-                    HomeScreen(state, padding, ::navigate, ::refreshHome, refreshBlePower={withBle("refreshPower")})
+                    HomeScreen(
+                        state,
+                        padding,
+                        ::navigate,
+                        ::refreshHome,
+                        refreshBlePower={withBle("refreshPower")},
+                        setupBannerDismissed = timetablePreferences.setupBannerDismissed,
+                        onDismissSetupBanner = { setTimetablePreferences(timetablePreferences.copy(setupBannerDismissed = true)) }
+                    )
                 }
                 else->OrdersScreen(state,padding,::navigate,{
                     if(state.checkout?.orderId!=null) vm.refreshOrder(true)
@@ -824,6 +857,44 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
             }
         }
         }
+    }
+    if (showOnboarding) {
+        KekeOnboardingDialog(
+            initial = timetablePreferences,
+            alreadySignedIn = !state.schoolAccount?.password.isNullOrEmpty() && state.schoolAccount?.paused != true,
+            onDismiss = { showOnboarding = false },
+            onComplete = { outcome ->
+                showOnboarding = false
+                val hasNotifPermission = Build.VERSION.SDK_INT < 33 ||
+                    ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                val notificationsAllowed = androidx.core.app.NotificationManagerCompat.from(activity).areNotificationsEnabled()
+                val enableNow = outcome.reminderEnabled && hasNotifPermission && notificationsAllowed
+                pendingReminderEnable = outcome.reminderEnabled && !enableNow
+                setTimetablePreferences(
+                    timetablePreferences.copy(
+                        campus = outcome.campus,
+                        leadMinutes = outcome.leadMinutes,
+                        reminderEnabled = if (outcome.reminderEnabled) enableNow else false,
+                        onboardingDone = true
+                    )
+                )
+                if (outcome.syncNow) syncTimetable()
+            }
+        )
+    }
+    if (showDormPrompt && page.isEmpty() && timetableTab && !state.water.anyWaterConfigured) {
+        DormQuickSetupSheet(
+            portalDormAddress = state.campus.portalDormAddress,
+            onConfigureDorm = {
+                showDormPrompt = false
+                setTimetablePreferences(timetablePreferences.copy(dormPromptDismissed = true))
+                page = "dorm"
+            },
+            onDismiss = {
+                showDormPrompt = false
+                setTimetablePreferences(timetablePreferences.copy(dormPromptDismissed = true))
+            }
+        )
     }
     }
 }

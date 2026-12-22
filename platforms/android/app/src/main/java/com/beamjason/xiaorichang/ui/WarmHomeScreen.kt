@@ -42,7 +42,9 @@ internal fun WarmHomeScreen(
     padding: PaddingValues,
     navigate: (String) -> Unit,
     refresh: () -> Unit,
-    openShower: (Boolean) -> Unit
+    openShower: (Boolean) -> Unit,
+    showSetupBanner: Boolean = false,
+    onDismissSetupBanner: () -> Unit = {}
 ) {
     val now by produceState(System.currentTimeMillis()) {
         while (true) {
@@ -74,6 +76,10 @@ internal fun WarmHomeScreen(
         Spacer(Modifier.height(28.dp))
         WarmHomeBalances(state, now, divider, navigate)
         WarmHomeUpdate(state)
+        if (showSetupBanner && state.setupCount < 2) {
+            Spacer(Modifier.height(14.dp))
+            WarmSetupBanner(state.setupCount, ink, muted, divider, { navigate("setup") }, onDismissSetupBanner)
+        }
         Spacer(Modifier.height(28.dp))
         WarmHomeShower(state, openShower)
         if (state.account != null || state.unresolvedLaundry) {
@@ -98,6 +104,37 @@ internal fun WarmHomeScreen(
         if (state.campus.configured) {
             Spacer(Modifier.height(21.dp))
             WarmHomeRecents(state, recent, now, divider) { navigate("cardRecords") }
+        }
+    }
+}
+
+@Composable
+private fun WarmSetupBanner(
+    setupCount: Int,
+    ink: Color,
+    muted: Color,
+    divider: Color,
+    onOpen: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.72f))
+            .border(0.8.dp, divider, androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+            .clickable(role = Role.Button, onClick = onOpen)
+            .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(Icons.Outlined.Tune, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            NativeText("继续完成设置（$setupCount/2）", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = ink)
+            Text("学校账号与宿舍水控，洗衣机可稍后添加", fontSize = 11.5.sp, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp)) {
+            Icon(Icons.Outlined.Close, "隐藏提示", Modifier.size(16.dp), tint = muted)
         }
     }
 }

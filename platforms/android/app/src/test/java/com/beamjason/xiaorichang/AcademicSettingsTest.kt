@@ -90,4 +90,11 @@ class AcademicSettingsTest {
         assertEquals("示例问题", payload.getString("message"))
         assertEquals("campus-daily-android", payload.getString("configVersion"))
     }
+
+    @Test fun onboardingFlagsDefaultToFalse() {
+        val prefs = TimetablePreferences()
+        assertFalse(prefs.onboardingDone)
+        assertFalse(prefs.dormPromptDismissed)
+        assertFalse(prefs.setupBannerDismissed)
+    }
 }

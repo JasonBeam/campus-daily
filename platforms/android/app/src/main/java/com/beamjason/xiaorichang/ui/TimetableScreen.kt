@@ -222,9 +222,15 @@ fun TimetableScreen(
     val focus = lessons.firstOrNull { showTomorrow || minutes < (it.endBell(periods)?.end ?: 1440) }
     var detail by remember { mutableStateOf<TimetableCourse?>(null) }
 
+    val topPadding = PaddingValues(
+        start = padding.calculateStartPadding(LayoutDirection.Ltr),
+        end = padding.calculateEndPadding(LayoutDirection.Ltr),
+        top = padding.calculateTopPadding()
+    )
+    val bottomPadding = padding.calculateBottomPadding()
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         TimetableAurora(if (showWeek) null else focus?.let(coursePalette)?.accent, Modifier.matchParentSize())
-        Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+        Column(Modifier.fillMaxSize().padding(topPadding).consumeWindowInsets(topPadding)) {
             Row(Modifier.fillMaxWidth().height(56.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("GClass 课刻", Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurface,
                     fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
@@ -246,11 +252,12 @@ fun TimetableScreen(
                         effectiveSnapshot, exams, periods, now,
                         showNonCurrentWeek = settings.showNonCurrentWeek,
                         exemptNames = settings.exemptCourseNames,
+                        bottomPadding = bottomPadding,
                         palette = coursePalette, openExams = onExams
                     ) { detail = it }
                 }
                 else -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp).padding(top = 6.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    .padding(horizontal = 16.dp).padding(top = 6.dp, bottom = 24.dp + bottomPadding), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(if (showTomorrow) "明日课表预告" else "今日课程", fontSize = 24.sp,

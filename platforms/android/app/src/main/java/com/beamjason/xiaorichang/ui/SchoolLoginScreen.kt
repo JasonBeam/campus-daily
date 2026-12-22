@@ -32,7 +32,8 @@ fun SchoolLoginScreen(
     onClearSavedPassword: () -> Unit,
     onOpenSchoolSite: () -> Unit,
     onUseWebLogin: () -> Unit,
-    onDismissError: () -> Unit
+    onDismissError: () -> Unit,
+    fromTimetable: Boolean = false
 ) {
     val saved = s.schoolAccount
     var account by rememberSaveable(saved?.account) { mutableStateOf(saved?.account.orEmpty()) }
@@ -78,8 +79,14 @@ fun SchoolLoginScreen(
         }
 
         Group {
-            NativeText("连接校园卡", style = MaterialTheme.typography.titleLarge)
-            Hint("与学校官网登录使用的账号和密码相同。")
+            NativeText(
+                if (fromTimetable) "登录学校账号" else "连接校园卡",
+                style = MaterialTheme.typography.titleLarge
+            )
+            Hint(
+                if (fromTimetable) "登录一次即可同时打通课表、考试和校园卡，账号密码与学校官网相同，仅本机加密保存。"
+                else "登录一次即可同时用于校园卡与课表同步，账号密码与学校官网相同，仅本机加密保存。"
+            )
 
             OutlinedTextField(
                 value = account,

@@ -32,6 +32,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
@@ -51,10 +52,11 @@ import java.util.Locale
 
 @Composable
 fun Page(padding:PaddingValues=PaddingValues(),modifier:Modifier=Modifier,spacing:Dp=18.dp,top:Dp=20.dp,content:@Composable ColumnScope.()->Unit) {
-    // Keep the scroll viewport above the interactive tab bar: a child can be
-    // geometrically visible while its button is still covered by floating tabs.
-    LazyColumn(modifier.fillMaxSize().padding(bottom=padding.calculateBottomPadding()),contentPadding=PaddingValues(start=20.dp,end=20.dp,
-        top=padding.calculateTopPadding()+top,bottom=24.dp),horizontalAlignment=Alignment.CenterHorizontally) {
+    // Put bottom inset inside contentPadding so scrolled cards glide behind the
+    // floating glass tab bar instead of clipping to a solid dark band above it,
+    // while keeping the final item fully scrollable above the capsule.
+    LazyColumn(modifier.fillMaxSize(),contentPadding=PaddingValues(start=20.dp,end=20.dp,
+        top=padding.calculateTopPadding()+top,bottom=padding.calculateBottomPadding()+24.dp),horizontalAlignment=Alignment.CenterHorizontally) {
         item { Column(Modifier.widthIn(max=560.dp).fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(spacing),content=content) }
     }
 }
@@ -120,7 +122,9 @@ fun HomeScreen(
     padding:PaddingValues,
     navigate:(String)->Unit,
     refresh:()->Unit,
-    refreshBlePower:()->Unit={}
+    refreshBlePower:()->Unit={},
+    setupBannerDismissed:Boolean=false,
+    onDismissSetupBanner:()->Unit={}
 ) {
     RefreshablePage(
         isRefreshing=s.busy.any {it in setOf("card","power","orderRefresh")},
@@ -170,7 +174,19 @@ fun HomeScreen(
                 }
                 PlainAction("校园充值 ↗"){navigate("recharge")}
             }
-            if(s.setupCount<2) Group {NavRow("继续完成设置","学校账号与宿舍，洗衣机可稍后添加",Icons.Outlined.Tune){navigate("setup")}}
+            if(s.setupCount<2 && !setupBannerDismissed) Group(padding=PaddingValues(start=16.dp,end=4.dp,top=6.dp,bottom=6.dp)) {
+                Row(verticalAlignment=Alignment.CenterVertically,modifier=Modifier.fillMaxWidth().clickable(role=Role.Button){navigate("setup")}) {
+                    Icon(Icons.Outlined.Tune,null,Modifier.size(20.dp),tint=MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(2.dp)) {
+                        NativeText("继续完成设置（${s.setupCount}/2）",style=MaterialTheme.typography.bodyMedium,fontWeight=FontWeight.Medium)
+                        Hint("学校账号与宿舍，洗衣机可稍后添加")
+                    }
+                    IconButton(onClick=onDismissSetupBanner) {
+                        Icon(Icons.Outlined.Close,"隐藏提示",Modifier.size(18.dp),tint=MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
             BoxWithConstraints {
                 val waterDetail = if(s.water.isCloudWater) {
                     s.water.cloudDeviceName.ifBlank { s.campus.dorm.ifBlank { "扫码水表" } }
@@ -854,7 +870,7 @@ fun DormSetupContent(
         Hint(s.campus.portalDormAddress)
         if(waterMode=="ble" && s.dormSetup.autoMatched)Hint("已匹配热水宿舍，请核对后保存。")
     }
-    AutomaticPowerContent(s,powerChoice,powerRetry)
+    AutomaticPowerContent(s,powerChoice,powerRetry,onManualSetup={navigate("powerSetup")})
     if(cloudWaterActions!=null && waterMode==null) {
         Group {
             NativeText("选择热水类型",style=MaterialTheme.typography.titleMedium)
@@ -1024,8 +1040,15 @@ fun DormSetupContent(
 }
 
 @Composable
-private fun AutomaticPowerContent(s:CampusUiState,choose:(CampusPowerCandidate)->Unit,retry:()->Unit) {
-    if(s.matchingPower || s.powerChoices.isNotEmpty() || s.powerMatchIssue!=null || s.campus.buildingId.isNotBlank())Group {
+private fun AutomaticPowerContent(
+    s:CampusUiState,
+    choose:(CampusPowerCandidate)->Unit,
+    retry:()->Unit,
+    onManualSetup:(()->Unit)?=null
+) {
+    val showCard = s.matchingPower || s.powerChoices.isNotEmpty() || s.powerMatchIssue!=null ||
+        s.campus.buildingId.isNotBlank() || s.campus.isBleAmmeter || (onManualSetup!=null && s.campus.configured)
+    if(showCard) Group {
         NativeText("宿舍电表",style=MaterialTheme.typography.titleMedium)
         when {
             s.matchingPower-> {LinearProgressIndicator(Modifier.fillMaxWidth());Hint("正在匹配电表，可以先保存热水宿舍。")}
@@ -1033,9 +1056,19 @@ private fun AutomaticPowerContent(s:CampusUiState,choose:(CampusPowerCandidate)-
                 Hint("学校目录里有同名楼栋，只需确认一次公寓。")
                 s.powerChoices.forEach{candidate->OutlinedButton({choose(candidate)},modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)){NativeText(candidate.label)}}
             }
-            s.campus.buildingId.isNotBlank()->Hint("电表已保存")
+            s.campus.isBleAmmeter->Hint("已绑定蓝牙电表：${s.campus.bleMeterName.ifBlank { s.cache.power?.room ?: s.campus.meterId }}")
+            s.campus.buildingId.isNotBlank()->Hint("一卡通电表已保存")
+            else->Hint("可自动匹配一卡通电表，或手动切换为乐校通蓝牙电表。")
         }
-        s.powerMatchIssue?.let{Hint(it);TextButton(retry){NativeText("重试匹配电表")}}
+        s.powerMatchIssue?.let{Hint(it)}
+        if(s.powerMatchIssue!=null || onManualSetup!=null) {
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                if(s.powerMatchIssue!=null) TextButton(retry){NativeText("重试匹配电表")}
+                if(onManualSetup!=null) TextButton(onManualSetup){
+                    NativeText(if(s.campus.buildingId.isNotBlank() || s.campus.isBleAmmeter) "更换电表" else "手动绑定 / 蓝牙电表")
+                }
+            }
+        }
     }
 }
 
@@ -1152,7 +1185,7 @@ fun PowerSetupScreen(
                 }
                 Hint("从学校一卡通目录选择楼栋与房间，可在后台自动同步余额与电量。")
             }
-            AutomaticPowerContent(s,vm::choosePowerApartment){vm.matchPowerAutomatically(true)}
+            AutomaticPowerContent(s,vm::choosePowerApartment,retry={vm.matchPowerAutomatically(true)})
             if(!s.campus.configured) ActionButton("先登录学校账号") { navigate("login") }
             else {
                 OutlinedButton({ search=""; vm.loadPower() },enabled=!busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { NativeText("重新读取位置列表") }
