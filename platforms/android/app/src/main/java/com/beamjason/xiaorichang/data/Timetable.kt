@@ -98,6 +98,12 @@ fun weekday(date: Long): Int = ((SchoolCalendar.calendar(date).get(Calendar.DAY_
 
 private fun JSONArray.objects() = List(length(), ::getJSONObject)
 
+internal fun JSONObject.optNonNullString(key: String, fallback: String = ""): String =
+    if (isNull(key)) fallback else optString(key, fallback)
+
+internal fun JSONArray.optNonNullString(index: Int, fallback: String = ""): String =
+    if (isNull(index)) fallback else optString(index, fallback)
+
 internal object TimetableParser {
     private val section = Regex("[\\[［]\\s*(\\d{1,2})(?:\\s*[-~～—–－]\\s*(\\d{1,2}))?\\s*[\\]］]")
     private val weekTail = Regex("(?:^|\\s)([0-9]+(?:\\s*[-~～—–－至]\\s*[0-9]+)?(?:\\s*[,，、]\\s*[0-9]+(?:\\s*[-~～—–－至]\\s*[0-9]+)?)*)\\s*周?\\s*(?:[（(]?\\s*([单双])\\s*周?\\s*[）)]?)?\\s*$")
@@ -106,25 +112,36 @@ internal object TimetableParser {
     fun read(report: JSONObject, now: Long): TimetableSnapshot? {
         val blocks = report.optJSONArray("blocks") ?: return null
         val summary = report.optJSONArray("summary") ?: return null
-        val parsed = blocks.objects().map { parseBlock(it) ?: return null }.distinct()
+        val parsed = List(blocks.length()) { index ->
+            val block = blocks.optJSONObject(index) ?: return null
+            parseBlock(block) ?: return null
+        }.distinct()
         val scheduledNames = parsed.mapTo(mutableSetOf()) { it.name }
-        val unscheduled = summary.objects().mapNotNull { row ->
-            val name = row.getString("name").substringAfter(']').trim()
-            if (name.isEmpty() || name in scheduledNames) null else UnscheduledCourse(
-                name, row.getString("teacher").substringAfter(']').trim(), row.getString("description").trim()
-            )
+        val unscheduled = buildList {
+            for (index in 0 until summary.length()) {
+                val row = summary.optJSONObject(index) ?: return null
+                val name = row.optNonNullString("name").substringAfter(']').trim()
+                if (name.isEmpty() || name in scheduledNames) continue
+                add(
+                    UnscheduledCourse(
+                        name,
+                        row.optNonNullString("teacher").substringAfter(']').trim(),
+                        row.optNonNullString("description").trim()
+                    )
+                )
+            }
         }.distinct()
         return TimetableSnapshot(
-            report.optString("semester"), firstMonday(report, now),
+            report.optNonNullString("semester"), firstMonday(report, now),
             maxOf(report.optInt("totalWeeks").coerceIn(0, 35), parsed.maxOfOrNull { it.weeks.last() } ?: 0, 1), now,
             parsed.sortedWith(compareBy(TimetableCourse::day, TimetableCourse::firstPeriod, TimetableCourse::name)), unscheduled
         )
     }
 
     private fun parseBlock(block: JSONObject): TimetableCourse? {
-        val name = block.optString("name").trim()
+        val name = block.optNonNullString("name").trim()
         val day = block.optInt("day")
-        val details = block.optString("details").replace(Regex("[\\s\\u00a0]+"), " ").trim()
+        val details = block.optNonNullString("details").replace(Regex("[\\s\\u00a0]+"), " ").trim()
         val periods = section.find(details) ?: return null
         val first = periods.groupValues[1].toInt()
         val last = periods.groupValues[2].toIntOrNull() ?: first

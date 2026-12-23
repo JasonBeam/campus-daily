@@ -20,6 +20,7 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -103,7 +104,7 @@ fun CampusHeader(title:String,large:Boolean=false,back:(()->Unit)?=null,settings
 
 @Composable
 private fun ChromeButton(action:()->Unit,modifier:Modifier,wide:Boolean,content:@Composable ()->Unit) {
-    val dark=MaterialTheme.colorScheme.background==Color.Black
+    val dark=MaterialTheme.colorScheme.background.luminance()<0.5f
     Box(modifier.width(if(wide)56.dp else 44.dp).height(44.dp)
         .background(MaterialTheme.colorScheme.surface.copy(alpha=.35f),RoundedCornerShape(50))
         .border(.5.dp,if(dark)Color.White.copy(alpha=.18f)else Color(0xFFD2D2D7),RoundedCornerShape(50))
@@ -117,7 +118,7 @@ private fun ChromeButton(action:()->Unit,modifier:Modifier,wide:Boolean,content:
 fun CampusTabBar(selected:Int,onSelect:(Int)->Unit,backdrop:Backdrop,mode:GlassMode) {
     val surface=MaterialTheme.colorScheme.surface
     val shape=RoundedCornerShape(50)
-    val dark=MaterialTheme.colorScheme.background==Color.Black
+    val dark=MaterialTheme.colorScheme.background.luminance()<0.5f
     val glass=if(mode==GlassMode.SOLID) Modifier.background(surface.copy(alpha=.97f),shape)
         else Modifier.drawBackdrop(backdrop,shape={shape},effects={
             blur(10.dp.toPx())

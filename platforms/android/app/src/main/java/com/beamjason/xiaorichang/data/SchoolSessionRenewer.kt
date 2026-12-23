@@ -257,6 +257,17 @@ class SchoolSessionRenewer(
         updated
     }
 
+    /** Marks the saved school account as paused (e.g. after CAS rejects credentials during timetable sync). */
+    suspend fun pauseSavedAccount(expectedAccount: String? = null): SchoolAccount? = authMutex.withLock {
+        val current = savedAccount() ?: return@withLock null
+        if (expectedAccount != null && current.account != expectedAccount) return@withLock current
+        if (current.paused && current.unansweredAtMs == null) return@withLock current
+        val updated = current.copy(paused = true, unansweredAtMs = null)
+        writeJson(KEY_ACCOUNT, updated.json())
+        credentialGeneration.incrementAndGet()
+        updated
+    }
+
     /**
      * Runs a WebView login commit serialized with renewal and clears stale saved credentials
      * (including passwordless account metadata) once committed.
@@ -297,7 +308,8 @@ class SchoolSessionRenewer(
             dorm = fresh.dorm.ifBlank { previous.dorm },
             buildingId = fresh.buildingId.ifBlank { previous.buildingId },
             meterId = fresh.meterId.ifBlank { previous.meterId },
-            portalDormAddress = fresh.portalDormAddress.ifBlank { previous.portalDormAddress }
+            portalDormAddress = fresh.portalDormAddress.ifBlank { previous.portalDormAddress },
+            bleMeterName = fresh.bleMeterName.ifBlank { previous.bleMeterName }
         )
     }
 

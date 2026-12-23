@@ -145,6 +145,7 @@ class CampusAppWidgetProvider : AppWidgetProvider() {
                 views.setInt(R.id.widget_card_icon, "setColorFilter", iconColor)
                 views.setInt(R.id.widget_refresh_btn, "setColorFilter", ink3)
                 views.setTextColor(R.id.widget_power_label, ink2)
+                views.setTextViewText(R.id.widget_power_label, if (snap.powerUnit == "元") "电费余额" else "宿舍电量")
                 views.setTextColor(R.id.widget_card_label, ink2)
 
                 // Low power badge

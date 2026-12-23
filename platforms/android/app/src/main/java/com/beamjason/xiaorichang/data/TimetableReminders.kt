@@ -15,6 +15,8 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.beamjason.xiaorichang.MainActivity
 import com.beamjason.xiaorichang.security.SecureStore
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 internal data class CourseReminder(val due: Long, val start: Long, val courses: List<TimetableCourse>)
 
@@ -46,10 +48,11 @@ internal fun nextCourseReminder(snapshot: TimetableSnapshot, settings: Timetable
 }
 
 object TimetableReminders {
-    private const val ACTION = "campus.timetable.REMIND"
+    internal const val ACTION = "campus.timetable.REMIND"
     private const val CHANNEL = "timetable.reminders"
     private const val DUE = "due"
     private const val DELIVERED = "delivered"
+    private const val NOTIFICATION_ID = 930
 
     private fun state(context: Context) = context.getSharedPreferences("timetable.alarms", Context.MODE_PRIVATE)
     private fun alarm(context: Context) = context.getSystemService(AlarmManager::class.java)
@@ -58,21 +61,31 @@ object TimetableReminders {
 
     fun exactAllowed(context: Context): Boolean = Build.VERSION.SDK_INT < 31 || alarm(context).canScheduleExactAlarms()
 
+    @Synchronized fun clear(context: Context) {
+        alarm(context).cancel(pending(context))
+        NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
+        state(context).edit().remove(DUE).remove(DELIVERED).apply()
+    }
+
     @Synchronized fun refresh(context: Context) {
         val prefs = state(context)
         val settings = TimetablePreferencesStore(context).read()
         val timetable = if (settings.reminderEnabled) runCatching { activeTimetable(context) }.getOrNull() else null
+        val manager = alarm(context)
+        val operation = pending(context)
+        manager.cancel(operation)
+        if (timetable == null) {
+            NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
+            prefs.edit().remove(DUE).remove(DELIVERED).apply()
+            return
+        }
         val now = System.currentTimeMillis()
         val oldDue = prefs.getLong(DUE, 0)
         val delivered = prefs.getLong(DELIVERED, 0)
         val start = if (oldDue in (now - settings.leadMinutes * 60_000L)..now && oldDue > delivered) oldDue else now
-        val next = timetable?.let { nextCourseReminder(it, settings, maxOf(start, delivered + 1)) }
-        val manager = alarm(context)
-        val operation = pending(context)
-        manager.cancel(operation)
+        val next = nextCourseReminder(timetable, settings, maxOf(start, delivered + 1))
         if (next == null) {
             prefs.edit().remove(DUE).apply()
-            if (!settings.reminderEnabled) NotificationManagerCompat.from(context).cancel(930)
             return
         }
         prefs.edit().putLong(DUE, next.due).commit()
@@ -100,7 +113,7 @@ object TimetableReminders {
                 val names = current.courses.joinToString("、") { it.name }
                 val times = SchoolCalendar.calendar(current.start)
                 val time = bellTime(times.get(java.util.Calendar.HOUR_OF_DAY) * 60 + times.get(java.util.Calendar.MINUTE))
-                notify(context, "课前提醒", "$time · $names", 930)
+                notify(context, "课前提醒", "$time · $names", NOTIFICATION_ID)
             }
         }
         refresh(context)
@@ -127,7 +140,26 @@ object TimetableReminders {
 
 class TimetableReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == "campus.timetable.REMIND") TimetableReminders.deliver(context)
-        else TimetableReminders.refresh(context)
+        val appContext = context.applicationContext
+        val action = intent.action
+        val pending = goAsync()
+        try {
+            executor.execute {
+                try {
+                    if (action == TimetableReminders.ACTION) TimetableReminders.deliver(appContext)
+                    else TimetableReminders.refresh(appContext)
+                } finally {
+                    pending.finish()
+                }
+            }
+        } catch (_: Throwable) {
+            pending.finish()
+        }
+    }
+
+    private companion object {
+        val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "timetable-reminders").apply { isDaemon = true }
+        }
     }
 }

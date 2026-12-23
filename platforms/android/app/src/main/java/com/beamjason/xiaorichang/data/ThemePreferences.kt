@@ -25,8 +25,12 @@ enum class ThemeLock(val reason: String) {
     SHOWER_AND_LAUNDRY("先结算热水、处理完洗衣订单，再换主题。");
 
     companion object {
-        fun evaluate(water: ShowerSession?, checkout: CheckoutRecord?): ThemeLock? {
-            val showerActive = water != null && water.stage != ShowerStage.SETTLED
+        fun evaluate(
+            water: ShowerSession?,
+            checkout: CheckoutRecord?,
+            cloudWaterActive: Boolean = false
+        ): ThemeLock? {
+            val showerActive = cloudWaterActive || (water != null && water.stage != ShowerStage.SETTLED)
             val laundryActive = checkout != null && checkout.stage != CheckoutStage.COMPLETED
             return when {
                 showerActive && laundryActive -> SHOWER_AND_LAUNDRY

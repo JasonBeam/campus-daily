@@ -240,12 +240,17 @@ fun TimetableScreen(
             if (syncError != null) Text(syncError, Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 color = LocalCampusTokens.current.notice, style = MaterialTheme.typography.bodySmall)
             when {
-                effectiveSnapshot == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        if (showWeek) Button(onClick = onSync) { Text("同步教务课表后查看周视图") }
-                        else EmptyTimetable(onSync)
-                        Box(Modifier.padding(horizontal = 16.dp)) { UpcomingExamCard(exams, now, onExams) }
-                    }
+                effectiveSnapshot == null -> Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(top = 12.dp, bottom = 24.dp + bottomPadding),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    if (showWeek) Button(onClick = onSync) { Text("同步教务课表后查看周视图") }
+                    else EmptyTimetable(onSync)
+                    Box(Modifier.padding(horizontal = 16.dp)) { UpcomingExamCard(exams, now, onExams) }
                 }
                 showWeek -> pageState.SaveableStateProvider("week") {
                     TimetableWeek(

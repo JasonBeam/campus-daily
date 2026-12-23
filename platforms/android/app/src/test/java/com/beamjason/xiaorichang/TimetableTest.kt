@@ -37,4 +37,52 @@ class TimetableTest {
         report.put("blocks", JSONArray(listOf(JSONObject().put("name", "示例课程").put("day", 1).put("details", "未知格式"))))
         assertNull(TimetableParser.read(report, monday))
     }
+
+    @Test fun handlesJsonNullValuesWithoutLiteralNullStrings() {
+        val summaryRow = JSONObject()
+            .put("name", "[002]示例网课")
+            .put("teacher", JSONObject.NULL)
+            .put("description", JSONObject.NULL)
+        val report = JSONObject()
+            .put("semester", JSONObject.NULL)
+            .put("blocks", JSONArray())
+            .put("summary", JSONArray(listOf(summaryRow)))
+        val snapshot = requireNotNull(TimetableParser.read(report, monday))
+
+        assertEquals("", snapshot.semester)
+        assertEquals(1, snapshot.unscheduled.size)
+        assertEquals("示例网课", snapshot.unscheduled.single().name)
+        assertEquals("", snapshot.unscheduled.single().teacher)
+        assertEquals("", snapshot.unscheduled.single().description)
+
+        val nullNameBlock = JSONObject()
+            .put("name", JSONObject.NULL)
+            .put("day", 1)
+            .put("details", "示例教师 1-8周 [1-2] 教室")
+        val blockReport = JSONObject()
+            .put("semester", "示例学期")
+            .put("blocks", JSONArray(listOf(nullNameBlock)))
+            .put("summary", JSONArray())
+        assertNull(TimetableParser.read(blockReport, monday))
+    }
+
+    @Test fun returnsNullOnMalformedSummaryOrBlockRowsInsteadOfThrowing() {
+        val badSummary = JSONObject()
+            .put("semester", "示例学期")
+            .put("blocks", JSONArray())
+            .put("summary", JSONArray(listOf("not-an-object")))
+        assertNull(TimetableParser.read(badSummary, monday))
+
+        val nullSummaryEntry = JSONObject()
+            .put("semester", "示例学期")
+            .put("blocks", JSONArray())
+            .put("summary", JSONArray(listOf(JSONObject.NULL)))
+        assertNull(TimetableParser.read(nullSummaryEntry, monday))
+
+        val badBlock = JSONObject()
+            .put("semester", "示例学期")
+            .put("blocks", JSONArray(listOf("not-an-object")))
+            .put("summary", JSONArray())
+        assertNull(TimetableParser.read(badBlock, monday))
+    }
 }

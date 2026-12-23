@@ -50,6 +50,7 @@ internal fun WarmShowerScreen(
     val action = state.warmShowerAction()
     val startedAt = state.warmShowerStartTime()
     val settled = session?.stage == ShowerStage.SETTLED
+    val manuallyClosed = settled && session?.manuallyClosed == true
     val using = startedAt != null || cloud && !cw.statusUnconfirmed && cw.status == CloudWaterStatus.BUSY
     val reading = if (cloud) "cloudWater" in state.busy else "water" in state.busy || "verify" in state.busy
     val billingIssue = state.warmShowerBillingIssue()
@@ -65,6 +66,12 @@ internal fun WarmShowerScreen(
     val inlineFooter = LocalDensity.current.fontScale >= 1.5f
     var confirmManualSettle by rememberSaveable { mutableStateOf(false) }
     var confirmDismiss by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(pending) {
+        if (!pending) {
+            confirmManualSettle = false
+            confirmDismiss = false
+        }
+    }
     val hasSavedConsumption = !cloud && session?.stage == ShowerStage.SETTLEMENT_PENDING && !session.consumption.isNullOrBlank()
     val canManualSettleBle = !cloud && session != null && !settled &&
         (hasSavedConsumption || session.stage in setOf(ShowerStage.ACTIVE, ShowerStage.AUTHORIZATION_WRITE_PENDING, ShowerStage.CLOSE_WRITE_PENDING))
@@ -77,6 +84,7 @@ internal fun WarmShowerScreen(
         action == WarmShowerAction.SET_UP -> "还没设置热水"
         pending -> "本次用水待核对"
         using -> "正在洗澡"
+        manuallyClosed -> "已手动结束"
         settled -> "结算完成"
         cw.status == CloudWaterStatus.OFFLINE && cloud -> "水表离线"
         cw.status == CloudWaterStatus.DEVICE_BUSY && cloud -> "水表有人在用"
@@ -93,6 +101,7 @@ internal fun WarmShowerScreen(
         action == WarmShowerAction.SIGN_IN -> "登录后可核对学校用水状态。"
         action == WarmShowerAction.SET_UP -> "选择宿舍，再配置蓝牙水控或云端扫码水表。"
         billingIssue != null -> billingIssue
+        manuallyClosed -> "已手动结束本次记录，请以校园卡账单为准。"
         settled -> "学校已确认本次费用。"
         cloud && action == WarmShowerAction.CHECK -> "先刷新确认水表状态。"
         cloud -> "开始后由云端水表出水。"
@@ -177,10 +186,13 @@ internal fun WarmShowerScreen(
                 )
             },
             confirmButton = {
-                TextButton(onClick = {
-                    confirmManualSettle = false
-                    if (cloud) forceCloseCloud() else manualSettleBle()
-                }) { NativeText("确认结算") }
+                TextButton(
+                    enabled = !state.storageIssue && !state.transactionBusy && (!cloud || state.campus.configured),
+                    onClick = {
+                        confirmManualSettle = false
+                        if (cloud) forceCloseCloud() else manualSettleBle()
+                    }
+                ) { NativeText("确认结算") }
             },
             dismissButton = { TextButton(onClick = { confirmManualSettle = false }) { NativeText("取消") } }
         )
@@ -191,15 +203,21 @@ internal fun WarmShowerScreen(
             title = { NativeText("手动结束本次记录？") },
             text = {
                 NativeText(
-                    if (cloud) "将清除本次待核对状态并回到「准备洗澡」，实际扣费以官方缴费记录为准。"
-                    else "旧记录会安全归档保留在历史中，仅解除「核对上次用水」拦截，实际扣费以校园卡记录为准。"
+                    when {
+                        cloud -> "将清除本次待核对状态并回到「准备洗澡」，实际扣费以官方缴费记录为准。"
+                        hasSavedConsumption -> "本机已保存本次用水数据，建议优先点「重试提交结算」完成正式结算。如确认要手动结束，旧记录会归档保留，实际扣费以校园卡账单为准。"
+                        else -> "旧记录会安全归档保留在历史中，仅解除「核对上次用水」拦截，实际扣费以校园卡账单为准。"
+                    }
                 )
             },
             confirmButton = {
-                TextButton(onClick = {
-                    confirmDismiss = false
-                    if (cloud) confirmStoppedCloud() else dismissBle()
-                }) { NativeText("确认结束") }
+                TextButton(
+                    enabled = !state.storageIssue && !state.transactionBusy,
+                    onClick = {
+                        confirmDismiss = false
+                        if (cloud) confirmStoppedCloud() else dismissBle()
+                    }
+                ) { NativeText("确认结束") }
             },
             dismissButton = { TextButton(onClick = { confirmDismiss = false }) { NativeText("取消") } }
         )
@@ -247,6 +265,7 @@ internal fun WarmShowerScreen(
                 else NativeText(
                     when {
                         cloud -> "停水后在缴费记录查看"
+                        manuallyClosed && !reading -> "以校园卡账单为准"
                         settled && !reading -> "金额未返回"
                         else -> "结算后显示"
                     },
@@ -260,7 +279,7 @@ internal fun WarmShowerScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Outlined.Shower, null, Modifier.size(23.dp), tint = muted)
                         Column(Modifier.weight(1f)) {
-                            NativeText("已结算", fontSize = 17.sp)
+                            NativeText(if (manuallyClosed) "已手动结束" else "已结算", fontSize = 17.sp)
                             val day = warmShowerDayLabel(endedAt)
                             NativeText("$day ${SchoolCalendar.clock(endedAt)}", fontSize = 13.sp, color = muted)
                         }

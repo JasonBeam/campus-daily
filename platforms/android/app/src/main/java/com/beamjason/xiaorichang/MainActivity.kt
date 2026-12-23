@@ -41,6 +41,7 @@ import com.beamjason.xiaorichang.ui.*
 import com.beamjason.xiaorichang.net.PaymentDestination
 import com.beamjason.xiaorichang.net.ImmediatePolling
 import com.beamjason.xiaorichang.net.SchoolEndpoints
+import com.beamjason.xiaorichang.net.TimetableCredentialsRejectedException
 import com.beamjason.xiaorichang.net.TimetableSync
 import com.beamjason.xiaorichang.net.TimetableRequest
 import com.beamjason.xiaorichang.net.WasherPhotoCodes
@@ -98,16 +99,28 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
         if (timetablePreferencesStore.write(next)) timetablePreferences = next
         else vm.notice("暂时无法保存课表设置")
     }
+    var showDormPrompt by rememberSaveable { mutableStateOf(false) }
+    var pendingDormPromptAfterPermission by rememberSaveable { mutableStateOf(false) }
+    var syncAfterLogin by rememberSaveable { mutableStateOf(false) }
     val timetableNotificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) setTimetablePreferences(timetablePreferences.copy(reminderEnabled = true))
         else vm.notice("请在系统设置允许校日常发送课前通知")
+        if (pendingDormPromptAfterPermission) {
+            pendingDormPromptAfterPermission = false
+            val s = vm.state.value
+            if (!s.water.anyWaterConfigured && !timetablePreferences.dormPromptDismissed && !s.storageIssue && !s.transactionBusy) {
+                showDormPrompt = true
+            }
+        }
     }
-    fun setTimetableReminder(enabled: Boolean) {
+    fun setTimetableReminder(enabled: Boolean): Boolean {
         if (enabled && Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             timetableNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return true
         } else if (enabled && !androidx.core.app.NotificationManagerCompat.from(activity).areNotificationsEnabled()) {
             vm.notice("请在系统设置允许校日常发送通知")
         } else setTimetablePreferences(timetablePreferences.copy(reminderEnabled = enabled))
+        return false
     }
     var calendarStatus by remember { mutableStateOf<CalendarReminderStatus?>(null) }
     var calendarRefresh by remember { mutableIntStateOf(0) }
@@ -140,8 +153,27 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
     var examBackPage by rememberSaveable { mutableStateOf("") }
     var academicSyncRunning by rememberSaveable { mutableStateOf(false) }
     var showOnboarding by rememberSaveable { mutableStateOf(false) }
-    var showDormPrompt by rememberSaveable { mutableStateOf(false) }
     var pendingReminderEnable by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(state.accountSwitchNonce) {
+        if (state.accountSwitchNonce == 0) return@LaunchedEffect
+        timetable = null
+        exams = null
+        timetableError = null
+        examError = null
+        showDormPrompt = false
+        pendingDormPromptAfterPermission = false
+        timetablePreferences = timetablePreferencesStore.resetAccountScoped()
+        runCatching {
+            android.webkit.CookieManager.getInstance().removeAllCookies(null)
+            android.webkit.CookieManager.getInstance().flush()
+            android.webkit.WebStorage.getInstance().deleteAllData()
+        }
+        withContext(Dispatchers.IO) {
+            TimetableReminders.clear(activity.applicationContext)
+            TimetableCalendar.clearManaged(activity.applicationContext)
+        }
+        calendarRefresh++
+    }
     LaunchedEffect(timetableAccount) {
         val cached = withContext(Dispatchers.IO) {
             timetableAccount?.let { owner ->
@@ -175,12 +207,13 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
                     if (wasEmpty && tab == CampusTab.TODAY && page.isEmpty()) chooseTab(CampusTab.WEEK)
                     timetable = snapshot
                     vm.notice("已同步 ${snapshot.courses.size} 条排课，${snapshot.unscheduled.size} 条无固定时间课程")
-                    if (pendingReminderEnable) {
+                    val launchedPermission = if (pendingReminderEnable) {
                         pendingReminderEnable = false
                         setTimetableReminder(true)
-                    }
-                    if (wasEmpty && !vm.state.value.water.anyWaterConfigured && !timetablePreferences.dormPromptDismissed) {
-                        showDormPrompt = true
+                    } else false
+                    val s = vm.state.value
+                    if (wasEmpty && !s.water.anyWaterConfigured && !timetablePreferences.dormPromptDismissed && !s.storageIssue && !s.transactionBusy) {
+                        if (launchedPermission) pendingDormPromptAfterPermission = true else showDormPrompt = true
                     }
                 }
                 TimetableRequest.EXAMS -> {
@@ -208,6 +241,9 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
                 if (payload != null) saveAcademicSync(account, kind, payload) else reportAcademicError(kind, "未能读取同步结果，请重试")
             }
         } else {
+            if (data.getBooleanExtra(TimetableSyncActivity.RESULT_REJECTED, false)) {
+                vm.pauseSavedSchoolAccount(data.getStringExtra(TimetableSyncActivity.RESULT_ACCOUNT))
+            }
             reportAcademicError(kind, data.getStringExtra(TimetableSyncActivity.RESULT_ERROR))
         }
     }
@@ -218,6 +254,7 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
         reportAcademicError(kind, null)
         val account = vm.state.value.schoolAccount
         if (account?.password.isNullOrEmpty() || account?.paused == true) {
+            syncAfterLogin = true
             page = "timetableLogin"
             vm.notice("请登录学校账号并勾选在本机保存密码")
         } else if (Build.VERSION.SDK_INT >= 28) {
@@ -258,7 +295,10 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
                 if (current?.account == saved.account && current.password == saved.password) {
                     saveAcademicSync(saved.account, timetableRequest, snapshot)
                 }
-            }, onFailure = { reportAcademicError(timetableRequest, it.message ?: "同步失败，请重试") })
+            }, onFailure = {
+                if (it is TimetableCredentialsRejectedException) vm.pauseSavedSchoolAccount(saved.account)
+                reportAcademicError(timetableRequest, it.message ?: "同步失败，请重试")
+            })
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -564,8 +604,8 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
     LaunchedEffect(warmHome, page, state.campus.cardOwner, state.campus.configured) {
         if ((warmHome || page == "cardRecords") && state.campus.configured) vm.loadCardRecords()
     }
-    LaunchedEffect(restoreWarmCloudClock, state.campus.owner, state.water.cloudDeviceCode) {
-        if (restoreWarmCloudClock) vm.refreshCloudWater(includeBilling=false)
+    LaunchedEffect(restoreWarmCloudClock, warmWater, state.campus.owner, state.water.cloudDeviceCode) {
+        if (restoreWarmCloudClock) vm.refreshCloudWater(includeBilling=warmWater)
     }
     LaunchedEffect(state.message) {state.message?.let {snackbar.showSnackbar(it);vm.notice(null)}}
     fun closePage() {
@@ -646,7 +686,7 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
                 savedAccountMasked = state.schoolAccount?.takeIf { !it.password.isNullOrEmpty() && !it.paused }?.masked,
                 updateState = updateState,
                 update = ::setTimetablePreferences,
-                setReminder = ::setTimetableReminder,
+                setReminder = { setTimetableReminder(it) },
                 openExactSettings = {
                     if (Build.VERSION.SDK_INT >= 31) runCatching {
                         activity.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${activity.packageName}")))
@@ -668,21 +708,23 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
                 openExams = ::openExams,
                 onClearSavedPassword = vm::clearSavedPassword,
                 onOpenLogin = {
+                    syncAfterLogin = false
                     timetableReturnPage = page
                     page = "timetableLogin"
                 },
                 onClearTimetableData = {
                     scope.launch {
-                        withContext(Dispatchers.IO) {
+                        val calendarCleared = withContext(Dispatchers.IO) {
                             runCatching { timetableStore.clear() }
                             runCatching { examStore.clear() }
+                            TimetableReminders.clear(activity.applicationContext)
                             TimetableCalendar.clearManaged(activity.applicationContext)
                         }
                         timetable = null
                         exams = null
                         setTimetablePreferences(timetablePreferences.copy(customFirstMonday = null, exemptCourseNames = emptySet()))
                         calendarRefresh++
-                        vm.notice("已清空本机课表与考试数据")
+                        vm.notice(if (calendarCleared) "已清空本机课表与考试数据" else "已清空本机课表与考试数据，但缺少日历权限未能清理系统日历日程")
                     }
                 },
                 onCheckUpdate = {
@@ -800,8 +842,10 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
                     val fromTimetable = page == "timetableLogin"
                     vm.loginWithPassword(account,password,savePassword) { saved ->
                         if (fromTimetable && page == "timetableLogin") {
+                            val shouldSync = syncAfterLogin
+                            syncAfterLogin = false
                             page = timetableReturnPage
-                            if (savePassword) syncAcademic(timetableRequest)
+                            if (savePassword && shouldSync) syncAcademic(timetableRequest)
                         } else if (!fromTimetable) {
                             page=if(vm.state.value.water.anyWaterConfigured) "" else if(saved.portalDormAddress.isNotBlank()) "dorm" else "setup"
                         }
@@ -882,7 +926,7 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
             }
         )
     }
-    if (showDormPrompt && page.isEmpty() && timetableTab && !state.water.anyWaterConfigured) {
+    if (showDormPrompt && page.isEmpty() && timetableTab && !state.water.anyWaterConfigured && !state.storageIssue && !state.transactionBusy) {
         DormQuickSetupSheet(
             portalDormAddress = state.campus.portalDormAddress,
             onConfigureDorm = {

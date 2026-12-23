@@ -1,6 +1,7 @@
 package com.beamjason.xiaorichang.ui
 
 import android.app.DatePickerDialog
+import android.app.Dialog
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.TimePickerDialog
@@ -62,9 +63,32 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val StatusGreen = Color(0xFF22C55E)
 private val StatusAmber = Color(0xFFF59E0B)
+
+private class DialogHolder<T : Dialog>(var current: T? = null) {
+    fun show(next: T) {
+        current?.dismiss()
+        current = next
+        next.setOnDismissListener { if (current === next) current = null }
+        next.show()
+    }
+
+    fun dismiss() {
+        current?.dismiss()
+        current = null
+    }
+}
+
+private fun formatSchoolDate(millis: Long): String =
+    SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).apply {
+        timeZone = TimeZone.getTimeZone("Asia/Shanghai")
+    }.format(Date(millis))
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -97,42 +121,47 @@ internal fun TimetableSettingsScreen(
 ) = TimetableStyle {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
+    val scope = rememberCoroutineScope()
     var editPeriods by rememberSaveable { mutableStateOf(false) }
     var showDiagnostics by rememberSaveable { mutableStateOf(false) }
     var showWidgetSheet by rememberSaveable { mutableStateOf(false) }
     var showFeedback by rememberSaveable { mutableStateOf(false) }
     var showClearConfirm by rememberSaveable { mutableStateOf(false) }
     var showResetConfirm by rememberSaveable { mutableStateOf(false) }
-    var unreadFeedback by remember { mutableIntStateOf(TimetableFeedback.countUnread(TimetableFeedback.loadHistory(context))) }
+    var unreadFeedback by remember { mutableIntStateOf(0) }
+    val dateDialogHolder = remember { DialogHolder<DatePickerDialog>() }
+    DisposableEffect(Unit) {
+        onDispose { dateDialogHolder.dismiss() }
+    }
 
     LaunchedEffect(Unit) {
+        val local = withContext(Dispatchers.IO) { TimetableFeedback.loadHistory(context) }
+        unreadFeedback = TimetableFeedback.countUnread(local)
         unreadFeedback = TimetableFeedback.countUnread(TimetableFeedback.refreshReplies(context))
     }
 
     val effectiveMonday = settings.customFirstMonday ?: snapshot?.firstMonday
-    val mondayLabel = effectiveMonday?.let {
-        SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(Date(it))
-    } ?: "待同步"
+    val mondayLabel = effectiveMonday?.let(::formatSchoolDate) ?: "待同步"
     val semesterLabel = snapshot?.semester?.takeIf(String::isNotBlank) ?: "本学期"
     val totalWeeks = snapshot?.totalWeeks ?: 20
 
     fun pickStartMonday() {
         val cal = SchoolCalendar.calendar(effectiveMonday ?: System.currentTimeMillis())
-        DatePickerDialog(
+        val dialog = DatePickerDialog(
             context,
             { _, year, month, dayOfMonth ->
                 val picked = SchoolCalendar.dateMillis(year, month + 1, dayOfMonth)
                 val monday = SchoolCalendar.addDays(picked, 1 - weekday(picked))
                 update(settings.copy(customFirstMonday = monday))
-                onMessage("已将第 1 周周一设为 ${SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(Date(monday))}")
+                onMessage("已将第 1 周周一设为 ${formatSchoolDate(monday)}")
             },
             cal.get(Calendar.YEAR),
             cal.get(Calendar.MONTH),
             cal.get(Calendar.DAY_OF_MONTH)
         ).apply {
             setTitle("选择本学期第 1 周的周一日期")
-            show()
         }
+        dateDialogHolder.show(dialog)
     }
 
     val topPadding = PaddingValues(
@@ -392,7 +421,7 @@ internal fun TimetableSettingsScreen(
                 TextButton(
                     onClick = { showClearConfirm = true },
                     modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.textButtonColors(contentColor = Color(0xFFF87171)),
+                    colors = ButtonDefaults.textButtonColors(contentColor = colors.error),
                     contentPadding = PaddingValues(vertical = 8.dp)
                 ) {
                     Icon(Icons.Outlined.DeleteOutline, null, Modifier.size(16.dp))
@@ -465,7 +494,10 @@ internal fun TimetableSettingsScreen(
         onMessage = onMessage,
         onDismiss = {
             showFeedback = false
-            unreadFeedback = TimetableFeedback.countUnread(TimetableFeedback.loadHistory(context))
+            scope.launch {
+                val updated = withContext(Dispatchers.IO) { TimetableFeedback.loadHistory(context) }
+                unreadFeedback = TimetableFeedback.countUnread(updated)
+            }
         }
     )
     if (showResetConfirm) {
@@ -933,19 +965,24 @@ private fun BellScheduleEditor(settings: TimetablePreferences, dismiss: () -> Un
     var periods by remember { mutableStateOf(settings.periods) }
     var changed by remember { mutableStateOf(false) }
     var restorePreset by remember { mutableStateOf(false) }
+    val timeDialogHolder = remember { DialogHolder<TimePickerDialog>() }
+    DisposableEffect(Unit) {
+        onDispose { timeDialogHolder.dismiss() }
+    }
     val valid = validBellSchedule(periods)
     fun edit(index: Int, start: Boolean) {
         val period = periods[index]
         val initial = if (start) period.start else period.end
         val label = "第 ${index + 1} 节${if (start) "开始" else "结束"}"
-        TimePickerDialog(context, { _, hours, minutes ->
+        val dialog = TimePickerDialog(context, { _, hours, minutes ->
             val instant = hours * 60 + minutes
             periods = periods.toMutableList().apply {
                 set(index, if (start) period.copy(start = instant) else period.copy(end = instant))
             }
             changed = true
             restorePreset = false
-        }, initial / 60, initial % 60, true).apply { setTitle(label); show() }
+        }, initial / 60, initial % 60, true).apply { setTitle(label) }
+        timeDialogHolder.show(dialog)
     }
     ModalBottomSheet(
         onDismissRequest = dismiss,

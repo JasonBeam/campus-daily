@@ -45,14 +45,23 @@ data class TimetablePreferences(
     val setupBannerDismissed: Boolean = false
 ) {
     val periods get() = customPeriods ?: campus.periods
+
+    fun clearAccountScoped(): TimetablePreferences = copy(
+        customFirstMonday = null,
+        exemptCourseNames = emptySet(),
+        dormPromptDismissed = false,
+        setupBannerDismissed = false
+    )
 }
+
+fun clearAccountScoped(current: TimetablePreferences): TimetablePreferences = current.clearAccountScoped()
 
 class TimetablePreferencesStore(context: Context) {
     private val prefs = context.getSharedPreferences("timetable.preferences", Context.MODE_PRIVATE)
 
     fun read(): TimetablePreferences = runCatching {
         val json = JSONObject(prefs.getString("settings", "{}").orEmpty())
-        val campus = TimetableCampus.entries.firstOrNull { it.name == json.optString("campus") } ?: TimetableCampus.XINGHU
+        val campus = TimetableCampus.entries.firstOrNull { it.name == json.optNonNullString("campus") } ?: TimetableCampus.XINGHU
         val periods = json.optJSONArray("periods")?.let { array ->
             List(array.length()) { index -> array.getJSONArray(index).let { BellPeriod(it.getInt(0), it.getInt(1)) } }
         }?.takeIf(::validBellSchedule)
@@ -60,7 +69,7 @@ class TimetablePreferencesStore(context: Context) {
         val exempt = json.optJSONArray("exemptCourses")?.let { array ->
             buildSet {
                 for (i in 0 until array.length()) {
-                    array.optString(i).trim().takeIf(String::isNotEmpty)?.let(::add)
+                    array.optNonNullString(i).trim().takeIf(String::isNotEmpty)?.let(::add)
                 }
             }
         }.orEmpty()
@@ -94,8 +103,11 @@ class TimetablePreferencesStore(context: Context) {
         if (settings.exemptCourseNames.isNotEmpty()) {
             json.put("exemptCourses", JSONArray(settings.exemptCourseNames.sorted()))
         }
-        return prefs.edit().putString("settings", json.toString()).commit()
+        prefs.edit().putString("settings", json.toString()).apply()
+        return true
     }
+
+    fun resetAccountScoped(): TimetablePreferences = read().clearAccountScoped().also(::write)
 }
 
 val reminderLeadOptions = listOf(10, 15, 20, 30)

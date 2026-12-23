@@ -75,22 +75,25 @@ internal fun TimetableFeedbackSheet(
     var submitting by remember { mutableStateOf(false) }
     var loadingHistory by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var history by remember { mutableStateOf(TimetableFeedback.loadHistory(context)) }
+    var history by remember { mutableStateOf<List<FeedbackRecord>>(emptyList()) }
 
-    suspend fun loadHistory(markSeen: Boolean) {
-        val cached = TimetableFeedback.loadHistory(context)
+    suspend fun loadHistory(markSeen: Boolean, force: Boolean = false) {
+        val cached = TimetableFeedback.loadHistoryAsync(context)
         history = cached
         if (cached.isEmpty()) return
         loadingHistory = true
-        var latest = TimetableFeedback.refreshReplies(context)
-        if (markSeen && tab == 1) latest = TimetableFeedback.markAllRepliesSeen(context)
-        history = latest
-        loadingHistory = false
+        try {
+            var latest = TimetableFeedback.refreshReplies(context, force = force)
+            if (markSeen && tab == 1) latest = TimetableFeedback.markAllRepliesSeen(context)
+            history = latest
+        } finally {
+            loadingHistory = false
+        }
     }
 
     LaunchedEffect(Unit) {
         if (tab == 1) history = TimetableFeedback.markAllRepliesSeen(context)
-        loadHistory(markSeen = tab == 1)
+        loadHistory(markSeen = tab == 1, force = false)
     }
 
     val unread = TimetableFeedback.countUnread(history)
@@ -132,8 +135,10 @@ internal fun TimetableFeedbackSheet(
                 onChanged = { next ->
                     tab = next
                     if (next == 1) {
-                        history = TimetableFeedback.markAllRepliesSeen(context)
-                        scope.launch { loadHistory(markSeen = true) }
+                        scope.launch {
+                            history = TimetableFeedback.markAllRepliesSeen(context)
+                            loadHistory(markSeen = true, force = false)
+                        }
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -207,7 +212,7 @@ internal fun TimetableFeedbackSheet(
                                 submitting = false
                                 if (res.ok) {
                                     content = ""
-                                    history = TimetableFeedback.loadHistory(context)
+                                    history = TimetableFeedback.loadHistoryAsync(context)
                                     tab = 1
                                     onMessage(res.message)
                                 } else {
@@ -230,7 +235,7 @@ internal fun TimetableFeedbackSheet(
                 }
             } else {
                 FeedbackHistoryList(history, loadingHistory) {
-                    scope.launch { loadHistory(markSeen = true) }
+                    scope.launch { loadHistory(markSeen = true, force = true) }
                 }
             }
         }
@@ -244,6 +249,9 @@ private fun FeedbackHistoryList(
     onRefresh: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
+    val dark = timetableDark
+    val replyHeaderColor = if (dark) Color(0xFF34D399) else Color(0xFF047857)
+    val repliedStatusColor = if (dark) Color(0xFF22C55E) else Color(0xFF15803D)
     if (history.isEmpty()) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(vertical = 34.dp),
@@ -294,7 +302,7 @@ private fun FeedbackHistoryList(
                             if (rec.hasReply) "已回复" else "等待作者查看",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (rec.hasReply) Color(0xFF22C55E) else colors.onSurfaceVariant
+                            color = if (rec.hasReply) repliedStatusColor else colors.onSurfaceVariant
                         )
                     }
                     Spacer(Modifier.height(8.dp))
@@ -310,13 +318,13 @@ private fun FeedbackHistoryList(
                                 .padding(11.dp)
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Rounded.Verified, null, Modifier.size(14.dp), tint = Color(0xFF34D399))
+                                Icon(Icons.Rounded.Verified, null, Modifier.size(14.dp), tint = replyHeaderColor)
                                 Spacer(Modifier.width(5.dp))
                                 Text(
                                     "作者回复" + (rec.repliedAt?.takeIf(String::isNotBlank)?.let { " · ${formatIsoShort(it)}" }.orEmpty()),
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF34D399)
+                                    color = replyHeaderColor
                                 )
                             }
                             Spacer(Modifier.height(5.dp))

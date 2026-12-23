@@ -29,6 +29,7 @@
         <receiver android:name=".data.TimetableReminderReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="android.intent.action.TIME_SET" />
                 <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
@@ -49,6 +50,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity android:name=".TimetableSyncActivity" android:exported="false" android:process=":timetable" />
+        <service android:name=".TimetableAuthService" android:exported="false" />
+        <activity android:name=".TimetableSyncActivity" android:exported="false" android:process=":timetable" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|density|fontScale" />
     </application>
 </manifest>

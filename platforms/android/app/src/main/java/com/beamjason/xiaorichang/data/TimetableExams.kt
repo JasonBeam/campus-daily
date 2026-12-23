@@ -14,7 +14,7 @@ data class TimetableExam(val name: String, val day: Long?, val start: Int?, val 
     companion object {
         fun read(j: JSONObject) = TimetableExam(j.getString("name"), j.optLong("day").takeUnless { j.isNull("day") },
             j.optInt("start").takeUnless { j.isNull("start") }, j.optInt("end").takeUnless { j.isNull("end") },
-            j.optString("room"), j.optString("seat"), j.optString("round"), j.optString("rawTime"))
+            j.optNonNullString("room"), j.optNonNullString("seat"), j.optNonNullString("round"), j.optNonNullString("rawTime"))
     }
 }
 
@@ -51,12 +51,12 @@ internal object ExamReportParser {
     private val time = Regex("(\\d{1,2}[:：]\\d{2})\\s*[-~～至—–－]+\\s*(\\d{1,2}[:：]\\d{2})")
 
     fun read(report: JSONObject, now: Long): ExamsSnapshot? {
-        val semester = report.optString("semester").trim().takeIf(String::isNotEmpty) ?: return null
+        val semester = report.optNonNullString("semester").trim().takeIf(String::isNotEmpty) ?: return null
         val rows = report.optJSONArray("exams") ?: return null
         val exams = List(rows.length()) { index ->
-            val row = rows.getJSONObject(index)
-            val name = row.optString("name").substringAfter(']').trim().takeIf(String::isNotEmpty) ?: return null
-            val raw = row.optString("time").trim()
+            val row = rows.optJSONObject(index) ?: return null
+            val name = row.optNonNullString("name").substringAfter(']').trim().takeIf(String::isNotEmpty) ?: return null
+            val raw = row.optNonNullString("time").trim()
             val day = date.find(raw)?.destructured?.let { (year, month, day) ->
                 runCatching { SchoolCalendar.dateMillis(year.toInt(), month.toInt(), day.toInt()) }.getOrNull()
             }
@@ -65,8 +65,8 @@ internal object ExamReportParser {
                 val end = readBellTime(to)
                 if (start != null && end != null && start < end) start to end else null
             }
-            TimetableExam(name, day, interval?.first, interval?.second, row.optString("room").trim(),
-                row.optString("seat").trim(), row.optString("round").trim(), raw)
+            TimetableExam(name, day, interval?.first, interval?.second, row.optNonNullString("room").trim(),
+                row.optNonNullString("seat").trim(), row.optNonNullString("round").trim(), raw)
         }.distinctBy { listOf(it.name, it.day, it.start, it.end, it.room, it.seat) }
             .sortedWith(compareBy<TimetableExam> { it.day ?: Long.MAX_VALUE }.thenBy { it.start ?: Int.MAX_VALUE }.thenBy(TimetableExam::name))
         return ExamsSnapshot(semester, now, exams)

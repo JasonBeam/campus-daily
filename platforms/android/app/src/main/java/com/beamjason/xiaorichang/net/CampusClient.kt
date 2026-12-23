@@ -113,7 +113,8 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
             dorm = if (sameCard) previous?.dorm.orEmpty() else "",
             buildingId = if (sameCard) previous?.buildingId.orEmpty() else "",
             meterId = if (sameCard) previous?.meterId.orEmpty() else "",
-            portalDormAddress = if (sameCard) previous?.portalDormAddress.orEmpty() else ""
+            portalDormAddress = if (sameCard) previous?.portalDormAddress.orEmpty() else "",
+            bleMeterName = if (sameCard) previous?.bleMeterName.orEmpty() else ""
         )
     }
 

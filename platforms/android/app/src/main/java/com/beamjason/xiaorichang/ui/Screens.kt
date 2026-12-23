@@ -108,10 +108,10 @@ fun RefreshablePage(
 }
 
 @Composable
-fun NavRow(title:String,detail:String,icon:ImageVector=Icons.Default.Settings,done:Boolean=false,onClick:()->Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick=onClick).padding(vertical=10.dp).heightIn(min=56.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(14.dp)) {
-        Icon(if(done) Icons.Default.CheckCircle else icon,null,tint=MaterialTheme.colorScheme.primary,modifier=Modifier.size(24.dp))
-        Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)) { NativeText(title,fontWeight=FontWeight.Medium); Hint(detail) }
+fun NavRow(title:String,detail:String,icon:ImageVector=Icons.Default.Settings,done:Boolean=false,enabled:Boolean=true,onClick:()->Unit) {
+    Row(Modifier.fillMaxWidth().clickable(enabled=enabled,onClick=onClick).padding(vertical=10.dp).heightIn(min=56.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(14.dp)) {
+        Icon(if(done) Icons.Default.CheckCircle else icon,null,tint=if(enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,modifier=Modifier.size(24.dp))
+        Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)) { NativeText(title,fontWeight=FontWeight.Medium,color=if(enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant); Hint(detail) }
         Icon(Icons.Default.ChevronRight,null,tint=MaterialTheme.colorScheme.onSurfaceVariant,modifier=Modifier.size(14.dp))
     }
 }
@@ -138,7 +138,11 @@ fun HomeScreen(
                 Row(verticalAlignment=Alignment.CenterVertically) {
                     NativeText("双余额",style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
                     if(s.campus.isBleAmmeter) {
-                        PlainAction("蓝牙查电"){refreshBlePower()}
+                        TextButton(
+                            onClick=refreshBlePower,
+                            enabled=!s.storageIssue && !s.transactionBusy && "power" !in s.busy && "powerScan" !in s.busy,
+                            contentPadding=PaddingValues(horizontal=8.dp,vertical=4.dp)
+                        ) { NativeText("蓝牙查电") }
                         Spacer(Modifier.width(4.dp))
                     }
                     PlainAction(if(s.campus.buildingId.isBlank())"绑定电表" else "电表设置"){navigate("powerSetup")}
@@ -210,7 +214,10 @@ fun HomeScreen(
             if(s.unresolvedLaundry)Group {NavRow("洗衣订单",s.checkout?.order?.label ?: "订单结果待核对",Icons.Default.History){navigate("orders")}}
             s.waterSession?.takeIf {it.stage==ShowerStage.SETTLED}?.let {last->Group(padding=PaddingValues(16.dp)) {
                 Row(verticalAlignment=Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)) {NativeText("上次热水 · 已结算",style=MaterialTheme.typography.bodyMedium);last.endedAt?.let {Hint(time(it))}}
+                    Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)) {
+                        NativeText(if(last.manuallyClosed) "上次热水 · 已手动结束" else "上次热水 · 已结算",style=MaterialTheme.typography.bodyMedium)
+                        last.endedAt?.let {Hint(if(last.manuallyClosed) "${time(it)} · 请以校园卡账单为准" else time(it))}
+                    }
                     last.payFen?.let {NativeText("¥${moneyFen(it)}",style=MaterialTheme.typography.bodyMedium,fontWeight=FontWeight.Medium)}
                 }
             }}
@@ -252,7 +259,7 @@ private fun ServiceFeature(modifier:Modifier,title:String,detail:String,status:S
 fun waterLabel(s:CampusUiState):String = if(s.waterSession?.waitingForRelease==true)"等待水控释放" else if(s.waterSession?.stateReviewRequired==true)"本次待核对" else when(s.waterSession?.stage) {
     null -> if(s.water.configured) "已就绪" else "先选择宿舍与水控"
     ShowerStage.ACTIVE -> "已授权 · 可用水"
-    ShowerStage.SETTLED -> "结算完成"
+    ShowerStage.SETTLED -> if(s.waterSession.manuallyClosed) "已手动结束" else "结算完成"
     ShowerStage.SETTLEMENT_PENDING -> "结算待核对"
     else -> "操作结果待核对"
 }
@@ -297,11 +304,20 @@ fun WaterScreen(
     val stage=s.waterSession?.stage
     val finish=stage in setOf(ShowerStage.ACTIVE,ShowerStage.AUTHORIZATION_WRITE_PENDING) && s.waterSession?.stateReviewRequired!=true && s.waterSession?.waitingForRelease!=true
     val start=stage==null || stage==ShowerStage.SETTLED
+    val manuallyClosed=stage==ShowerStage.SETTLED && s.waterSession?.manuallyClosed==true
     val hasSavedConsumption=stage==ShowerStage.SETTLEMENT_PENDING && !s.waterSession?.consumption.isNullOrBlank()
     val canManualSettle=!start && (hasSavedConsumption || stage in setOf(ShowerStage.ACTIVE,ShowerStage.AUTHORIZATION_WRITE_PENDING,ShowerStage.CLOSE_WRITE_PENDING))
     var expanded by rememberSaveable {mutableStateOf(false)}
     var confirmManualSettle by rememberSaveable {mutableStateOf(false)}
     var confirmDismiss by rememberSaveable {mutableStateOf(false)}
+    LaunchedEffect(start, finish) {
+        if(start) {
+            confirmManualSettle=false
+            confirmDismiss=false
+        } else if(finish) {
+            confirmDismiss=false
+        }
+    }
     Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
         Page(modifier=Modifier.weight(1f),spacing=24.dp) {
             Row {NativeText("宿舍热水",Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant);NativeText(s.water.room.ifBlank {s.campus.dorm},style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)}
@@ -311,16 +327,16 @@ fun WaterScreen(
                     else Box(Modifier.size(7.dp).background(MaterialTheme.colorScheme.primary,RoundedCornerShape(50)))
                     NativeText(if("water" in s.busy)"正在连接水控…" else waterLabel(s),style=MaterialTheme.typography.titleLarge,fontWeight=FontWeight.Bold)
                 }
-                NativeText(when{s.waterSession?.stateReviewRequired==true->"上一笔费用待核对。确认机身已停水后，可检查并开始下一次洗澡。";finish->"水控已确认授权。结束后请确认现场停水。";stage==ShowerStage.SETTLED->"服务器已确认结算";start->"靠近水控并打开蓝牙，即可开始本次用水。";else->"上一笔记录已保留。下一次使用会重新检查水控并向学校申请授权。"},style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                NativeText(when{s.waterSession?.stateReviewRequired==true->"上一笔费用待核对。确认机身已停水后，可检查并开始下一次洗澡。";finish->"水控已确认授权。结束后请确认现场停水。";manuallyClosed->"已手动结束本次记录，请以校园卡账单为准";stage==ShowerStage.SETTLED->"服务器已确认结算";start->"靠近水控并打开蓝牙，即可开始本次用水。";else->"上一笔记录已保留。下一次使用会重新检查水控并向学校申请授权。"},style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Group {Row(verticalAlignment=Alignment.CenterVertically) {
                 NativeText("本次费用",Modifier.weight(1f),color=MaterialTheme.colorScheme.onSurfaceVariant)
-                NativeText(if(stage==ShowerStage.SETTLED)s.waterSession.payFen?.let {"¥${moneyFen(it)}"} ?: "金额未返回" else "结算后显示",style=if(stage==ShowerStage.SETTLED)MaterialTheme.typography.titleLarge else MaterialTheme.typography.bodyMedium)
+                NativeText(if(manuallyClosed) "以校园卡账单为准" else if(stage==ShowerStage.SETTLED) s.waterSession?.payFen?.let {"¥${moneyFen(it)}"} ?: "金额未返回" else "结算后显示",style=if(stage==ShowerStage.SETTLED && !manuallyClosed)MaterialTheme.typography.titleLarge else MaterialTheme.typography.bodyMedium)
             }}
             s.waterSession?.takeIf {it.endedAt!=null}?.let {last->Group {
                 NativeText("最近一次用水",style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
                 Row(verticalAlignment=Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(6.dp)){NativeText("已结算",style=MaterialTheme.typography.bodyMedium);Hint(time(last.endedAt!!))}
+                    Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(6.dp)){NativeText(if(last.manuallyClosed) "已手动结束" else "已结算",style=MaterialTheme.typography.bodyMedium);Hint(time(last.endedAt!!))}
                     last.payFen?.let {NativeText("¥${moneyFen(it)}",style=MaterialTheme.typography.bodyMedium)}
                 }
             }}
@@ -352,7 +368,9 @@ fun WaterScreen(
                     }
                 }
                 OutlinedButton({operate(false)},enabled=!s.storageIssue && !s.transactionBusy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) {NativeText("已按机身键停水？开始下一次洗澡")}
-                TextButton({confirmDismiss=true},enabled=!s.storageIssue && !s.transactionBusy,modifier=Modifier.fillMaxWidth()) {NativeText("确认已停水，手动结束本次记录")}
+                if(!finish) {
+                    TextButton({confirmDismiss=true},enabled=!s.storageIssue && !s.transactionBusy,modifier=Modifier.fillMaxWidth()) {NativeText("确认已停水，手动结束本次记录")}
+                }
                 Hint("先检查水控是否可用，再向学校申请本次授权。上一笔费用记录会保留，到账以学校为准。")
             }
             if(s.pendingWaterHistory>0)Hint("已保留 ${s.pendingWaterHistory} 笔费用待核对记录，可到学校官方热水消费明细核对。")
@@ -363,8 +381,8 @@ fun WaterScreen(
             Hint(if(finish)"结算完成前，请留在水控附近。" else "授权后，按水控上的出水键。")
         }
     }
-    if(confirmManualSettle) AlertDialog(onDismissRequest={confirmManualSettle=false},title={NativeText("手动结算本次用水？")},text={NativeText("将连接本宿舍水控读取当前状态并向学校提交结算；如果水控仍显示「使用中」，将不会误操作。")},confirmButton={TextButton({confirmManualSettle=false;manualSettle()}){NativeText("确认结算")}},dismissButton={TextButton({confirmManualSettle=false}){NativeText("取消")}})
-    if(confirmDismiss) AlertDialog(onDismissRequest={confirmDismiss=false},title={NativeText("手动结束本次记录？")},text={NativeText("旧记录会安全归档保留在历史中，仅解除待核对拦截，实际扣费以校园卡记录为准。")},confirmButton={TextButton({confirmDismiss=false;dismissBle()}){NativeText("确认结束")}},dismissButton={TextButton({confirmDismiss=false}){NativeText("取消")}})
+    if(confirmManualSettle) AlertDialog(onDismissRequest={confirmManualSettle=false},title={NativeText("手动结算本次用水？")},text={NativeText("将连接本宿舍水控读取当前状态并向学校提交结算；如果水控仍显示「使用中」，将不会误操作。")},confirmButton={TextButton({confirmManualSettle=false;manualSettle()},enabled=!s.storageIssue && !s.transactionBusy){NativeText("确认结算")}},dismissButton={TextButton({confirmManualSettle=false}){NativeText("取消")}})
+    if(confirmDismiss) AlertDialog(onDismissRequest={confirmDismiss=false},title={NativeText("手动结束本次记录？")},text={NativeText(if(hasSavedConsumption) "本机已保存本次用水数据，建议优先点「重试提交结算」完成正式结算。如确认要手动结束，旧记录会归档保留，实际扣费以校园卡账单为准。" else "旧记录会安全归档保留在历史中，仅解除待核对拦截，实际扣费以校园卡账单为准。")},confirmButton={TextButton({confirmDismiss=false;dismissBle()},enabled=!s.storageIssue && !s.transactionBusy){NativeText("确认结束")}},dismissButton={TextButton({confirmDismiss=false}){NativeText("取消")}})
 }
 
 @Composable
@@ -396,6 +414,16 @@ private fun CloudWaterScreenContent(
     val tokens = LocalCampusTokens.current
     var expanded by rememberSaveable { mutableStateOf(false) }
     var manualCode by rememberSaveable { mutableStateOf("") }
+    var confirmForceClose by rememberSaveable { mutableStateOf(false) }
+    var confirmStopped by rememberSaveable { mutableStateOf(false) }
+    val actionBlocked = busy || s.storageIssue || s.transactionBusy
+    val rebindBlocked = actionBlocked || pending || isUsing
+    LaunchedEffect(pending) {
+        if (!pending) {
+            confirmForceClose = false
+            confirmStopped = false
+        }
+    }
 
     val headline = when {
         busy -> cw.progress ?: "正在联系水表…"
@@ -482,17 +510,17 @@ private fun CloudWaterScreenContent(
                     Icon(if (expanded) Icons.Default.ExpandMore else CampusSymbols.ChevronForward, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurface)
                 }
                 if (expanded) {
-                    OutlinedButton(onRefresh, enabled = !busy && !s.storageIssue && s.campus.configured, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                    OutlinedButton(onRefresh, enabled = !actionBlocked && s.campus.configured, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                         NativeText(if (busy) "正在刷新…" else "刷新水表状态")
                     }
                     Hint("水表编号 ${s.water.cloudDeviceCode}")
                     if (cw.lastCheckedAt > 0) Hint("上次核对 ${clockSeconds(cw.lastCheckedAt)}")
                     HorizontalDivider()
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedButton(onScan, enabled = !busy && !pending, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                        OutlinedButton(onScan, enabled = !rebindBlocked, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
                             NativeText("扫码换绑")
                         }
-                        OutlinedButton(onPickPhoto, enabled = !busy && !pending, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                        OutlinedButton(onPickPhoto, enabled = !rebindBlocked, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
                             NativeText("相册选图")
                         }
                     }
@@ -506,24 +534,24 @@ private fun CloudWaterScreenContent(
                     if (manualCode.isNotBlank()) {
                         OutlinedButton(
                             onClick = { val trimmed = manualCode.trim(); if (trimmed.isNotBlank()) { onBind(trimmed); manualCode = "" } },
-                            enabled = !busy && !pending,
+                            enabled = !rebindBlocked,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                         ) {
                             NativeText("查询并绑定")
                         }
                     }
-                    TextButton(onSync, enabled = !busy && !pending, modifier = Modifier.fillMaxWidth()) {
+                    TextButton(onSync, enabled = !rebindBlocked, modifier = Modifier.fillMaxWidth()) {
                         NativeText("同步学校已绑定的水表")
                     }
-                    TextButton(onClear, enabled = !busy && !pending && !isUsing, modifier = Modifier.fillMaxWidth()) {
+                    TextButton(onClear, enabled = !rebindBlocked, modifier = Modifier.fillMaxWidth()) {
                         NativeText("切换热水类型")
                     }
                     if (pending) {
                         HorizontalDivider()
-                        OutlinedButton(onForceClose, enabled = !busy && !s.storageIssue && s.campus.configured, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                        OutlinedButton({ confirmForceClose = true }, enabled = !actionBlocked && s.campus.configured, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                             NativeText("手动停水并结算")
                         }
-                        TextButton(onConfirmStopped, enabled = !busy && !s.storageIssue, modifier = Modifier.fillMaxWidth()) {
+                        TextButton({ confirmStopped = true }, enabled = !actionBlocked, modifier = Modifier.fillMaxWidth()) {
                             NativeText("水表已关？手动结束本次记录")
                         }
                     }
@@ -564,6 +592,40 @@ private fun CloudWaterScreenContent(
             }
             if (!pending) Hint(if (isUsing) "结束确认前，请稍等状态刷新。" else "无需开蓝牙，点按即可远程出水。")
         }
+    }
+    if (confirmForceClose) {
+        AlertDialog(
+            onDismissRequest = { confirmForceClose = false },
+            title = { NativeText("手动停水并结算？") },
+            text = { NativeText("将向云端水表发送停水并结算指令，请确认当前是你本人或宿舍内正在使用的水表。") },
+            confirmButton = {
+                TextButton(
+                    enabled = !s.storageIssue && !s.transactionBusy && s.campus.configured,
+                    onClick = {
+                        confirmForceClose = false
+                        onForceClose()
+                    }
+                ) { NativeText("确认结算") }
+            },
+            dismissButton = { TextButton(onClick = { confirmForceClose = false }) { NativeText("取消") } }
+        )
+    }
+    if (confirmStopped) {
+        AlertDialog(
+            onDismissRequest = { confirmStopped = false },
+            title = { NativeText("手动结束本次记录？") },
+            text = { NativeText("将清除本次待核对状态并回到「准备洗澡」，实际扣费以官方缴费记录为准。") },
+            confirmButton = {
+                TextButton(
+                    enabled = !s.storageIssue && !s.transactionBusy,
+                    onClick = {
+                        confirmStopped = false
+                        onConfirmStopped()
+                    }
+                ) { NativeText("确认结束") }
+            },
+            dismissButton = { TextButton(onClick = { confirmStopped = false }) { NativeText("取消") } }
+        )
     }
 }
 
@@ -896,7 +958,7 @@ fun DormSetupContent(
     }
     if(waterMode=="cloud" && cloudWaterActions!=null) {
         val cloudBusy="cloudWater" in s.busy
-        val cloudLocked=s.unresolvedWater || s.cloudWater.statusUnconfirmed || s.cloudWater.status?.isUsing==true
+        val cloudLocked=s.storageIssue || s.transactionBusy || s.unresolvedWater || s.cloudWater.statusUnconfirmed || s.cloudWater.status?.isUsing==true
         Group {
             Row(verticalAlignment=Alignment.CenterVertically) {
                 NativeText("扫码水表",style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
@@ -966,7 +1028,7 @@ fun DormSetupContent(
         Group {
             Row(verticalAlignment=Alignment.CenterVertically) {
                 NativeText("蓝牙水控",style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
-                PlainAction("切换类型") { if(!s.unresolvedWater && !s.cloudWater.statusUnconfirmed && s.cloudWater.status?.isUsing!=true) waterMode=null }
+                PlainAction("切换类型") { if(!s.storageIssue && !s.transactionBusy && !s.unresolvedWater && !s.cloudWater.statusUnconfirmed && s.cloudWater.status?.isUsing!=true) waterMode=null }
             }
             Hint("按宿舍楼栋房间选择水控，靠近打开蓝牙核对编号。")
         }
@@ -1054,7 +1116,7 @@ private fun AutomaticPowerContent(
             s.matchingPower-> {LinearProgressIndicator(Modifier.fillMaxWidth());Hint("正在匹配电表，可以先保存热水宿舍。")}
             s.powerChoices.isNotEmpty()-> {
                 Hint("学校目录里有同名楼栋，只需确认一次公寓。")
-                s.powerChoices.forEach{candidate->OutlinedButton({choose(candidate)},modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)){NativeText(candidate.label)}}
+                s.powerChoices.forEach{candidate->OutlinedButton({choose(candidate)},enabled=!s.storageIssue,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)){NativeText(candidate.label)}}
             }
             s.campus.isBleAmmeter->Hint("已绑定蓝牙电表：${s.campus.bleMeterName.ifBlank { s.cache.power?.room ?: s.campus.meterId }}")
             s.campus.buildingId.isNotBlank()->Hint("一卡通电表已保存")
@@ -1094,6 +1156,8 @@ fun PowerSetupScreen(
     }
     val p=s.powerSetup; val busy="powerSetup" in s.busy || "saveMeter" in s.busy
     val bleBusy="powerScan" in s.busy || "power" in s.busy
+    val bleBlocked=bleBusy || busy || s.storageIssue || s.transactionBusy || "water" in s.busy || "verify" in s.busy
+    val mutateBlocked=busy || s.storageIssue
     val expectedBleName=remember(s.campus.portalDormAddress) {
         AmmeterProtocol.expectedBleMeterName(s.campus.portalDormAddress)
     }
@@ -1113,7 +1177,8 @@ fun PowerSetupScreen(
                     "一卡通在线电表",
                     "联网匹配或手动选择楼栋与房间，可后台同步电量与余额",
                     Icons.Outlined.Apartment,
-                    s.campus.buildingId.isNotBlank() && !s.campus.isBleAmmeter
+                    s.campus.buildingId.isNotBlank() && !s.campus.isBleAmmeter,
+                    enabled=!s.storageIssue
                 ) {
                     search = ""
                     selectedMode = "ecard"
@@ -1122,7 +1187,8 @@ fun PowerSetupScreen(
                     "乐校通蓝牙电表",
                     "近距离蓝牙直连读取余额与表计读数，无需在线目录",
                     Icons.Outlined.Bolt,
-                    s.campus.isBleAmmeter
+                    s.campus.isBleAmmeter,
+                    enabled=!s.storageIssue
                 ) {
                     selectedMode = "ble"
                 }
@@ -1132,7 +1198,11 @@ fun PowerSetupScreen(
             Group {
                 Row(verticalAlignment=Alignment.CenterVertically) {
                     NativeText("乐校通蓝牙电表",style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
-                    PlainAction("切换类型") { selectedMode = null }
+                    TextButton(
+                        onClick={ selectedMode = null },
+                        enabled=!s.storageIssue && !bleBusy && !busy,
+                        contentPadding=PaddingValues(horizontal=8.dp,vertical=4.dp)
+                    ) { NativeText("切换类型") }
                 }
                 Hint(buildString {
                     append("无需联网和校园网在线目录，靠近宿舍电表即可直连读取。")
@@ -1144,17 +1214,17 @@ fun PowerSetupScreen(
                     val kwh=s.cache.power?.remaining?.let { " · 表计读数 $it 度" } ?: ""
                     NativeText("当前绑定：$label（$bal$kwh）",style=MaterialTheme.typography.bodyMedium,fontWeight=FontWeight.Medium)
                     Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onRefreshBle,enabled=!bleBusy && !busy,modifier=Modifier.weight(1f).heightIn(min=48.dp)) {
+                        OutlinedButton(onRefreshBle,enabled=!bleBlocked,modifier=Modifier.weight(1f).heightIn(min=48.dp)) {
                             NativeText(if("power" in s.busy) "读取中…" else "立即蓝牙查电")
                         }
-                        TextButton({ vm.unbindBleAmmeter() },enabled=!bleBusy && !busy,modifier=Modifier.heightIn(min=48.dp)) {
+                        TextButton({ vm.unbindBleAmmeter() },enabled=!bleBlocked,modifier=Modifier.heightIn(min=48.dp)) {
                             NativeText("解绑")
                         }
                     }
                 }
                 ActionButton(
                     if("powerScan" in s.busy) "正在扫描附近电表…" else "扫描附近蓝牙电表",
-                    enabled=!bleBusy && !busy,
+                    enabled=!bleBlocked,
                     busy="powerScan" in s.busy,
                     onClick=onScanBle
                 )
@@ -1170,8 +1240,8 @@ fun PowerSetupScreen(
                             if(isBound) add("已绑定")
                             add("${cand.rssi} dBm")
                         }.joinToString(" · ")
-                        NavRow(cand.name, "$tag · ${cand.address}", Icons.Outlined.Bolt, isBound) {
-                            if(!bleBusy && !busy) onReadBle(cand)
+                        NavRow(cand.name, "$tag · ${cand.address}", Icons.Outlined.Bolt, isBound, enabled=!bleBlocked) {
+                            if(!bleBlocked) onReadBle(cand)
                         }
                     }
                 }
@@ -1181,22 +1251,26 @@ fun PowerSetupScreen(
             Group {
                 Row(verticalAlignment=Alignment.CenterVertically) {
                     NativeText("一卡通在线电表",style=MaterialTheme.typography.titleMedium,modifier=Modifier.weight(1f))
-                    PlainAction("切换类型") { selectedMode = null }
+                    TextButton(
+                        onClick={ selectedMode = null },
+                        enabled=!mutateBlocked,
+                        contentPadding=PaddingValues(horizontal=8.dp,vertical=4.dp)
+                    ) { NativeText("切换类型") }
                 }
                 Hint("从学校一卡通目录选择楼栋与房间，可在后台自动同步余额与电量。")
             }
             AutomaticPowerContent(s,vm::choosePowerApartment,retry={vm.matchPowerAutomatically(true)})
             if(!s.campus.configured) ActionButton("先登录学校账号") { navigate("login") }
             else {
-                OutlinedButton({ search=""; vm.loadPower() },enabled=!busy,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { NativeText("重新读取位置列表") }
+                OutlinedButton({ search=""; vm.loadPower() },enabled=!mutateBlocked,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { NativeText("重新读取位置列表") }
                 if(p.path.isNotEmpty()) NativeText(p.path.joinToString(" · "){it.name},style=MaterialTheme.typography.titleSmall)
                 OutlinedTextField(search,{search=it},label={NativeText("搜索楼栋或房间")},modifier=Modifier.fillMaxWidth(),singleLine=true)
                 if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 if(p.options.isNotEmpty()) Group { p.options.filter { it.name.contains(search,true) }.forEach { o ->
-                    NavRow(o.name,"继续选择",Icons.Outlined.Apartment) { if(!busy) { search=""; vm.choosePower(o) } }
+                    NavRow(o.name,"继续选择",Icons.Outlined.Apartment,enabled=!mutateBlocked) { if(!mutateBlocked) { search=""; vm.choosePower(o) } }
                 } }
                 if(p.meters.isNotEmpty()) Group { p.meters.filter { it.room.contains(search,true) }.forEach { m ->
-                    NavRow(m.room,"剩余 ${m.remaining} 度 · ¥${money(m.balance)} · 点击保存",Icons.Outlined.Bolt,s.campus.meterId==m.id) { if(!busy) vm.saveMeter(m) }
+                    NavRow(m.room,"剩余 ${m.remaining} 度 · ¥${money(m.balance)} · 点击保存",Icons.Outlined.Bolt,s.campus.meterId==m.id,enabled=!mutateBlocked) { if(!mutateBlocked) vm.saveMeter(m) }
                 } }
             }
         }
@@ -1327,11 +1401,11 @@ fun OrdersScreen(
     }
     s.waterSession?.let {water->
         if(r!=null)Spacer(Modifier.height(17.dp))
-        FormLabel(if(water.stage==ShowerStage.SETTLED)"最近热水结算" else "当前热水记录")
+        FormLabel(if(water.stage==ShowerStage.SETTLED) { if(water.manuallyClosed) "最近热水记录" else "最近热水结算" } else "当前热水记录")
         Surface(onClick={navigate("water")},shape=RoundedCornerShape(26.dp),color=MaterialTheme.colorScheme.surface){
             Row(Modifier.fillMaxWidth().padding(20.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
-                Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(6.dp)){NativeText(if(water.stage==ShowerStage.SETTLED)"热水已结算" else "热水洗澡");Hint(water.endedAt?.let(::time) ?: waterLabel(s))}
-                if(water.stage==ShowerStage.SETTLED)NativeText(water.payFen?.let {"¥${moneyFen(it)}"} ?: "金额未返回",style=MaterialTheme.typography.bodyMedium)
+                Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(6.dp)){NativeText(if(water.stage==ShowerStage.SETTLED) { if(water.manuallyClosed) "热水已手动结束" else "热水已结算" } else "热水洗澡");Hint(water.endedAt?.let(::time) ?: waterLabel(s))}
+                if(water.stage==ShowerStage.SETTLED)NativeText(if(water.manuallyClosed) "以校园卡账单为准" else water.payFen?.let {"¥${moneyFen(it)}"} ?: "金额未返回",style=MaterialTheme.typography.bodyMedium)
                 Icon(Icons.Default.ChevronRight,null,tint=MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -1433,7 +1507,7 @@ fun WasherSetupScreen(s:CampusUiState,padding:PaddingValues,actions:LaundryActio
 @Composable
 fun ThemeSelectorCard(s: CampusUiState, themeStore: ThemeStore, onBlocked: (String) -> Unit) {
     val current by themeStore.theme.collectAsState()
-    val lock = ThemeLock.evaluate(s.waterSession, s.checkout)
+    val lock = ThemeLock.evaluate(s.waterSession, s.checkout, cloudWaterActive = s.activeCloudWater)
     Group {
         NativeText("主题外观", style = MaterialTheme.typography.titleMedium)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {

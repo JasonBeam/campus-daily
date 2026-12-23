@@ -97,4 +97,86 @@ class AcademicSettingsTest {
         assertFalse(prefs.dormPromptDismissed)
         assertFalse(prefs.setupBannerDismissed)
     }
+
+    @Test fun examReportHandlesJsonNullFieldsWithoutLiteralNullStrings() {
+        val row = JSONObject()
+            .put("name", "[0002]线性代数")
+            .put("time", JSONObject.NULL)
+            .put("room", JSONObject.NULL)
+            .put("seat", JSONObject.NULL)
+            .put("round", JSONObject.NULL)
+        val report = JSONObject()
+            .put("semester", "2026-2027-1")
+            .put("exams", JSONArray(listOf(row)))
+        val result = requireNotNull(ExamReportParser.read(report, monday))
+
+        assertEquals(1, result.items.size)
+        val exam = result.items.single()
+        assertEquals("线性代数", exam.name)
+        assertEquals("", exam.room)
+        assertEquals("", exam.seat)
+        assertEquals("", exam.round)
+        assertEquals("", exam.rawTime)
+        assertNull(exam.day)
+        assertEquals("时间待定", exam.timeLabel)
+
+        val nullSemester = JSONObject().put("semester", JSONObject.NULL).put("exams", JSONArray())
+        assertNull(ExamReportParser.read(nullSemester, monday))
+
+        val nullNameRow = JSONObject().put("name", JSONObject.NULL).put("time", "2026-12-22 08:40-10:40")
+        val nullNameReport = JSONObject().put("semester", "2026-2027-1").put("exams", JSONArray(listOf(nullNameRow)))
+        assertNull(ExamReportParser.read(nullNameReport, monday))
+
+        val malformedRowReport = JSONObject().put("semester", "2026-2027-1").put("exams", JSONArray(listOf("bad-row")))
+        assertNull(ExamReportParser.read(malformedRowReport, monday))
+
+        val persistedWithNulls = JSONObject()
+            .put("name", "线性代数")
+            .put("day", JSONObject.NULL)
+            .put("start", JSONObject.NULL)
+            .put("end", JSONObject.NULL)
+            .put("room", JSONObject.NULL)
+            .put("seat", JSONObject.NULL)
+            .put("round", JSONObject.NULL)
+            .put("rawTime", JSONObject.NULL)
+        val parsedExam = TimetableExam.read(persistedWithNulls)
+        assertEquals("", parsedExam.room)
+        assertEquals("", parsedExam.seat)
+        assertEquals("", parsedExam.round)
+        assertEquals("", parsedExam.rawTime)
+    }
+
+    @Test fun clearAccountScopedResetsAccountFieldsAndPreservesDevicePreferences() {
+        val customPeriods = TimetableCampus.DAWANG.periods.toMutableList().apply {
+            this[0] = BellPeriod(8 * 60 + 30, 9 * 60 + 15)
+        }
+        val original = TimetablePreferences(
+            campus = TimetableCampus.DAWANG,
+            customPeriods = customPeriods,
+            reminderEnabled = true,
+            leadMinutes = 20,
+            calendarReminderEnabled = true,
+            customFirstMonday = monday,
+            showNonCurrentWeek = true,
+            exemptCourseNames = setOf("高等数学", "大学体育"),
+            onboardingDone = true,
+            dormPromptDismissed = true,
+            setupBannerDismissed = true
+        )
+
+        val cleared = clearAccountScoped(original)
+        assertEquals(cleared, original.clearAccountScoped())
+        assertNull(cleared.customFirstMonday)
+        assertTrue(cleared.exemptCourseNames.isEmpty())
+        assertFalse(cleared.dormPromptDismissed)
+        assertFalse(cleared.setupBannerDismissed)
+
+        assertEquals(TimetableCampus.DAWANG, cleared.campus)
+        assertEquals(customPeriods, cleared.customPeriods)
+        assertTrue(cleared.reminderEnabled)
+        assertEquals(20, cleared.leadMinutes)
+        assertTrue(cleared.calendarReminderEnabled)
+        assertTrue(cleared.showNonCurrentWeek)
+        assertTrue(cleared.onboardingDone)
+    }
 }

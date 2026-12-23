@@ -4,6 +4,9 @@ import android.graphics.BlurMaskFilter
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint as AndroidPaint
+import android.graphics.RadialGradient
+import android.graphics.Shader
+import android.os.Build
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -38,6 +41,7 @@ import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
@@ -305,14 +309,29 @@ internal fun KekeMetaBallsLoader(
         }
     }
 
+    val useBlurMaskFilter = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
     val blobPaint = remember {
         AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
             setColor(android.graphics.Color.WHITE)
             style = AndroidPaint.Style.FILL
+            if (!useBlurMaskFilter) {
+                shader = RadialGradient(
+                    0f, 0f, RADIAL_BLOB_BASE_RADIUS,
+                    intArrayOf(
+                        android.graphics.Color.WHITE,
+                        android.graphics.Color.argb(215, 255, 255, 255),
+                        android.graphics.Color.argb(95, 255, 255, 255),
+                        android.graphics.Color.TRANSPARENT
+                    ),
+                    floatArrayOf(0f, 0.42f, 0.72f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
         }
     }
     val layerPaint = remember { AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG) }
-    var lastSigma by remember { mutableFloatStateOf(-1f) }
+    val lastSigma = remember { FloatHolder(-1f) }
+    val filterCache = remember { ColorFilterCache() }
 
     Canvas(
         modifier = modifier.pointerInput(animationSize, completed) {
@@ -332,28 +351,36 @@ internal fun KekeMetaBallsLoader(
         val cy = size.height / 2f
         val lookSize = state.lookSize
         val mixed = lerp(color, successColor, easeOutCubic(state.completeProgress))
-        val r = mixed.red * 255f
-        val g = mixed.green * 255f
-        val b = mixed.blue * 255f
-
-        layerPaint.colorFilter = ColorMatrixColorFilter(
-            ColorMatrix(
-                floatArrayOf(
-                    0f, 0f, 0f, 0f, r,
-                    0f, 0f, 0f, 0f, g,
-                    0f, 0f, 0f, 0f, b,
-                    0f, 0f, 0f, 22f, -9f * 255f
+        val mixedArgb = mixed.toArgb()
+        val cachedFilter = filterCache.filter
+        if (cachedFilter == null || filterCache.argb != mixedArgb) {
+            val r = mixed.red * 255f
+            val g = mixed.green * 255f
+            val b = mixed.blue * 255f
+            val nextFilter = ColorMatrixColorFilter(
+                ColorMatrix(
+                    floatArrayOf(
+                        0f, 0f, 0f, 0f, r,
+                        0f, 0f, 0f, 0f, g,
+                        0f, 0f, 0f, 0f, b,
+                        0f, 0f, 0f, 22f, -9f * 255f
+                    )
                 )
             )
-        )
+            filterCache.argb = mixedArgb
+            filterCache.filter = nextFilter
+            layerPaint.colorFilter = nextFilter
+        } else if (layerPaint.colorFilter !== cachedFilter) {
+            layerPaint.colorFilter = cachedFilter
+        }
 
         drawIntoCanvas { canvas ->
             val native = canvas.nativeCanvas
             // Match Flutter logical-px sigma: (logicalPxPerUnit * 1.15).clamp(7.0, 18.0)
             val blurSigma = (pxPerUnit * 1.15f).coerceIn(7f * density, 18f * density)
-            if (kotlin.math.abs(blurSigma - lastSigma) > 0.25f) {
+            if (useBlurMaskFilter && kotlin.math.abs(blurSigma - lastSigma.value) > 0.25f) {
                 blobPaint.maskFilter = BlurMaskFilter(blurSigma, BlurMaskFilter.Blur.NORMAL)
-                lastSigma = blurSigma
+                lastSigma.value = blurSigma
             }
             val saved = native.saveLayer(0f, 0f, size.width, size.height, layerPaint)
             val checkStrokeRadius = 1.95f
@@ -362,26 +389,77 @@ internal fun KekeMetaBallsLoader(
                 val blendedRad = rawRad + (checkStrokeRadius - rawRad) * state.completeProgress
                 val radPx = blendedRad * pxPerUnit * 1.15f
                 if (radPx <= 0.5f) continue
-                drawDeformedBlurBlob(
-                    native, blobPaint,
-                    cx + ball.x * pxPerUnit,
-                    cy - ball.y * pxPerUnit,
-                    radPx, ball.a, ball.b
-                )
+                if (useBlurMaskFilter) {
+                    drawDeformedBlurBlob(
+                        native, blobPaint,
+                        cx + ball.x * pxPerUnit,
+                        cy - ball.y * pxPerUnit,
+                        radPx, ball.a, ball.b
+                    )
+                } else {
+                    drawDeformedRadialBlob(
+                        native, blobPaint,
+                        cx + ball.x * pxPerUnit,
+                        cy - ball.y * pxPerUnit,
+                        radPx + blurSigma * 0.85f, ball.a, ball.b
+                    )
+                }
             }
             val cBlendedRad = state.cursorRadius + (checkStrokeRadius - state.cursorRadius) * state.completeProgress
             val cRadPx = cBlendedRad * pxPerUnit * 1.12f
             if (cRadPx > 0.5f) {
-                drawDeformedBlurBlob(
-                    native, blobPaint,
-                    cx + state.cx * pxPerUnit,
-                    cy - state.cy * pxPerUnit,
-                    cRadPx, state.ca, state.cb
-                )
+                if (useBlurMaskFilter) {
+                    drawDeformedBlurBlob(
+                        native, blobPaint,
+                        cx + state.cx * pxPerUnit,
+                        cy - state.cy * pxPerUnit,
+                        cRadPx, state.ca, state.cb
+                    )
+                } else {
+                    drawDeformedRadialBlob(
+                        native, blobPaint,
+                        cx + state.cx * pxPerUnit,
+                        cy - state.cy * pxPerUnit,
+                        cRadPx + blurSigma * 0.85f, state.ca, state.cb
+                    )
+                }
             }
             native.restoreToCount(saved)
         }
     }
+}
+
+private const val RADIAL_BLOB_BASE_RADIUS = 100f
+
+private class FloatHolder(var value: Float)
+
+private class ColorFilterCache(
+    var argb: Int = 0,
+    var filter: ColorMatrixColorFilter? = null
+)
+
+private fun drawDeformedRadialBlob(
+    canvas: android.graphics.Canvas,
+    paint: AndroidPaint,
+    x: Float,
+    y: Float,
+    radius: Float,
+    a: Float,
+    b: Float
+) {
+    val scale = radius / RADIAL_BLOB_BASE_RADIUS
+    val mag = sqrt(a * a + b * b).coerceIn(0f, 0.45f)
+    canvas.save()
+    canvas.translate(x, y)
+    if (mag >= 0.01f) {
+        val deg = (0.5f * atan2(-b, a) * 180f / PI.toFloat())
+        canvas.rotate(deg)
+        canvas.scale(scale * exp(mag), scale * exp(-mag))
+    } else {
+        canvas.scale(scale, scale)
+    }
+    canvas.drawCircle(0f, 0f, RADIAL_BLOB_BASE_RADIUS, paint)
+    canvas.restore()
 }
 
 private fun drawDeformedBlurBlob(

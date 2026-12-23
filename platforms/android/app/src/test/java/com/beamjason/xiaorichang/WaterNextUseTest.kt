@@ -117,12 +117,13 @@ class WaterNextUseTest {
         assertEquals(1L,receipt3.payFen);assertEquals(ShowerStage.SETTLED,s3.current?.stage)
         assertTrue(r3.writes.isEmpty());assertEquals(1,p3.settlements)
 
-        // 4) markManuallyClosed archives old record and clears stuck lock
+        // 4) markManuallyClosed archives old record and clears stuck lock without fabricating server settlement
         val s4=Store();val r4=Radio();val p4=Service(s4)
         val old=ShowerSession(ShowerStage.ACTIVE,profile.machineId,"radio",stateReviewRequired=true)
         s4.current=old
         val c4=WaterController(r4,p4,s4)
-        c4.markManuallyClosed()
-        assertEquals(listOf(old),s4.history);assertEquals(ShowerStage.SETTLED,s4.current?.stage);assertNull(s4.current?.payFen)
+        assertTrue(c4.markManuallyClosed())
+        assertEquals(listOf(old),s4.history);assertEquals(ShowerStage.SETTLED,s4.current?.stage);assertNull(s4.current?.payFen);assertTrue(s4.current!!.manuallyClosed)
+        assertFalse(c4.markManuallyClosed())
     }
 }

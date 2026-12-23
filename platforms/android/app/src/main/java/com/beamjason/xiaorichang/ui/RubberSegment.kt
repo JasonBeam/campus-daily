@@ -49,12 +49,12 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -131,6 +131,7 @@ internal fun <T> RubberSegment(
     val selectedIndex = items.indexOfFirst { it.value == value }.coerceAtLeast(0)
     var committedIndex by remember { mutableIntStateOf(selectedIndex) }
     var innerWidthPx by remember { mutableFloatStateOf(0f) }
+    var lastItemCount by remember { mutableIntStateOf(0) }
     var pressedSlot by remember { mutableStateOf<Int?>(null) }
     var dragging by remember { mutableStateOf(false) }
     var generation by remember { mutableIntStateOf(0) }
@@ -270,18 +271,30 @@ internal fun <T> RubberSegment(
                             break
                         }
                         if (!change.pressed) {
+                            if (!isDragging && change.isConsumed) cancelled = true
                             pointerUpPos = change.position
                             velocityTracker.addPosition(change.uptimeMillis, change.position)
                             break
                         }
                         velocityTracker.addPosition(change.uptimeMillis, change.position)
                         if (onThumb) {
+                            if (!isDragging && change.isConsumed) {
+                                cancelled = true
+                                break
+                            }
                             val currentX = change.position.x - insetPx
                             if (!isDragging && abs(currentX - startX) >= deadzonePx) {
-                                isDragging = true
-                                dragging = true
-                                dragOffset = currentX - edgeL.value
-                                dragWidth = (slotRight(committedIndex) - slotLeft(committedIndex)).coerceAtLeast(1f)
+                                val dx = abs(change.position.x - down.position.x)
+                                val dy = abs(change.position.y - down.position.y)
+                                if (dx >= dy) {
+                                    isDragging = true
+                                    dragging = true
+                                    dragOffset = currentX - edgeL.value
+                                    dragWidth = (slotRight(committedIndex) - slotLeft(committedIndex)).coerceAtLeast(1f)
+                                } else {
+                                    cancelled = true
+                                    break
+                                }
                             }
                             if (isDragging) {
                                 change.consume()
@@ -295,8 +308,9 @@ internal fun <T> RubberSegment(
                                 scope.launch { edgeL.snapTo(nextL) }
                                 scope.launch { edgeR.snapTo(nextR) }
                             }
-                        } else if (change.positionChange().getDistanceSquared() > deadzonePx * deadzonePx) {
+                        } else if (change.isConsumed || (change.position - down.position).getDistanceSquared() > deadzonePx * deadzonePx) {
                             pressedSlot = null
+                            cancelled = true
                         }
                     }
 
@@ -313,11 +327,17 @@ internal fun <T> RubberSegment(
                         commit(to)
                         land(to, velocity = vX, flick = flick, withSquash = flick)
                     } else if (!cancelled) {
-                        val tapSlot = slotAtX(pointerUpPos.x - insetPx)
-                        if (tapSlot != committedIndex) {
-                            val from = committedIndex
-                            commit(tapSlot)
-                            travel(from, tapSlot)
+                        val inBounds = pointerUpPos.x in 0f..size.width.toFloat() &&
+                            pointerUpPos.y in 0f..size.height.toFloat()
+                        if (inBounds) {
+                            val tapSlot = slotAtX(pointerUpPos.x - insetPx)
+                            if (tapSlot != committedIndex) {
+                                val from = committedIndex
+                                commit(tapSlot)
+                                travel(from, tapSlot)
+                            } else if (onThumb) {
+                                land(committedIndex, velocity = 0f, flick = false, withSquash = false)
+                            }
                         } else if (onThumb) {
                             land(committedIndex, velocity = 0f, flick = false, withSquash = false)
                         }
@@ -330,8 +350,9 @@ internal fun <T> RubberSegment(
     ) {
         val nextInnerW = with(density) { maxWidth.toPx() }.coerceAtLeast(0f)
         LaunchedEffect(nextInnerW, items.size) {
-            if (nextInnerW > 0f && abs(nextInnerW - innerWidthPx) > 0.5f) {
+            if (nextInnerW > 0f && (abs(nextInnerW - innerWidthPx) > 0.5f || items.size != lastItemCount)) {
                 innerWidthPx = nextInnerW
+                lastItemCount = items.size
                 val idx = selectedIndex.coerceIn(0, items.lastIndex)
                 committedIndex = idx
                 edgeL.snapTo((nextInnerW / items.size) * idx)
@@ -351,6 +372,15 @@ internal fun <T> RubberSegment(
             alpha = 0.72f,
             active = false,
             fontSize = fontSize,
+            onSelect = { idx ->
+                if (idx != committedIndex) {
+                    val from = committedIndex
+                    commit(idx)
+                    travel(from, idx)
+                } else {
+                    commit(idx)
+                }
+            },
             modifier = Modifier.fillMaxSize()
         )
 
@@ -397,6 +427,7 @@ private fun <T> RubberSegmentLabelRow(
     alpha: Float,
     active: Boolean,
     fontSize: TextUnit,
+    onSelect: ((Int) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
@@ -419,6 +450,10 @@ private fun <T> RubberSegmentLabelRow(
                         if (!active) Modifier.semantics(mergeDescendants = true) {
                             selected = index == selectedIndex
                             role = Role.Tab
+                            onClick {
+                                if (index != selectedIndex) onSelect?.invoke(index)
+                                true
+                            }
                         } else Modifier
                     ),
                 contentAlignment = Alignment.Center
