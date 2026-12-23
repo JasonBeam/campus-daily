@@ -17,7 +17,7 @@ data class WaterSettings(
     val cloudDeviceName: String = ""
 ) {
     val hasPlatform get() = (access?.let{runCatching{it.validate()}.isSuccess} == true || secret.isNotBlank() && sid.isNotBlank()) && bleName.isNotBlank() && typeId >= 0 && version > 0
-    val bleRoomBound get() = hasPlatform && machineId.matches(Regex("[0-9A-Fa-f]{8}")) && schoolId.matches(Regex("[A-Za-z0-9.-]{1,64}"))
+    val bleRoomBound get() = hasPlatform && access == null && machineId.matches(Regex("[0-9A-Fa-f]{8}")) && schoolId.matches(Regex("[A-Za-z0-9.-]{1,64}")) && bleName.length <= 64
     val configured get() = runCatching { profile().validate() }.isSuccess
     val cloudGatewayEnum: CloudWaterGateway? get() = CloudWaterGateway.fromCode(cloudGateway)
     val isCloudWater get() = cloudGatewayEnum != null && cloudDeviceCode.isNotBlank()
@@ -41,6 +41,33 @@ data class WaterSettings(
 fun previouslyVerifiedAddress(water:WaterSettings,student:String,school:String,machine:String,room:String):String? =
     water.address?.takeIf { it.isNotBlank() && student.isNotBlank() && school.isNotBlank() && machine.isNotBlank() && room.isNotBlank() &&
         water.studentId==student && water.schoolId==school && water.machineId.equals(machine,ignoreCase=true) && water.room==room }
+
+/** Exports only personal water identity and dorm controller binding, never the
+ * bundled platform secret/sid or physical/cloud addresses. */
+fun exportPersonalWaterConfig(water: WaterSettings): String {
+    require(water.configured && water.access == null) { "尚未保存完整个人热水身份，请先在余额正常时读取并保存宿舍" }
+    val personal = JSONObject()
+        .put("studentId", water.studentId)
+        .put("schoolId", water.schoolId)
+        .put("machineId", water.machineId.uppercase(java.util.Locale.ROOT))
+        .put("room", water.room.trim().take(64).filterNot(Char::isISOControl))
+    return JSONObject().put("water", personal).toString(2)
+}
+
+/** Restores a secret-free personal water backup by merging with the app's
+ * bundled/existing direct water platform parameters. Full legacy backups pass through unchanged. */
+fun mergePersonalWaterBackup(parsed: WaterSettings, basePlatform: WaterSettings?): WaterSettings {
+    if (parsed.hasPlatform || parsed.access != null || parsed.secret.isNotBlank() || parsed.sid.isNotBlank()) return parsed
+    if (parsed.studentId.isBlank() || parsed.machineId.isBlank()) return parsed
+    val base = basePlatform?.takeIf { it.hasPlatform && it.access == null } ?: return parsed
+    return parsed.copy(
+        secret = base.secret,
+        sid = base.sid,
+        bleName = base.bleName,
+        typeId = base.typeId,
+        version = base.version
+    )
+}
 
 fun CampusConfig.json() = JSONObject().put("syscustid",syscustid).put("acc_token",token).put("areacode",areaCode)
     .put("custid",custid).put("timestamp",timestamp).put("userAgent",userAgent).put("dorm",dorm)

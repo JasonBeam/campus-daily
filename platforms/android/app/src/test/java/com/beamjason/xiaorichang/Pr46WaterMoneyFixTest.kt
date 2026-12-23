@@ -16,6 +16,8 @@ import com.beamjason.xiaorichang.data.RenewOutcome
 import com.beamjason.xiaorichang.data.SchoolSessionRenewer
 import com.beamjason.xiaorichang.data.ThemeLock
 import com.beamjason.xiaorichang.data.WaterSettings
+import com.beamjason.xiaorichang.data.exportPersonalWaterConfig
+import com.beamjason.xiaorichang.data.mergePersonalWaterBackup
 import com.beamjason.xiaorichang.net.CampusClient
 import com.beamjason.xiaorichang.net.CampusConfig
 import com.beamjason.xiaorichang.net.CheckoutRecord
@@ -288,5 +290,82 @@ class Pr46WaterMoneyFixTest {
         assertTrue(paused!!.paused)
         assertNull(paused.unansweredAtMs)
         assertTrue(renewer.savedAccount()!!.paused)
+    }
+
+    @Test
+    fun personalWaterBackupOmitsPlatformSecretsAndRoundTripsWithBundledPlatform() {
+        val platform = WaterSettings(
+            secret = "private-platform-secret",
+            sid = "private-platform-sid",
+            bleName = "fixture-ble",
+            typeId = 1,
+            version = 1
+        )
+        val full = platform.copy(
+            studentId = "fixture-student",
+            schoolId = "fixture-school",
+            machineId = "aabbccdd",
+            address = "AA:BB:CC:DD:EE:FF",
+            serverMac = "11:22:33:44:55:66",
+            room = "2栋504",
+            cloudGateway = CloudWaterGateway.GD.code,
+            cloudDeviceCode = "M001",
+            cloudDeviceName = "测试水表"
+        )
+
+        val exportedText = exportPersonalWaterConfig(full)
+        assertFalse(exportedText.contains("private-platform-secret"))
+        assertFalse(exportedText.contains("private-platform-sid"))
+        assertFalse(exportedText.contains("AA:BB:CC:DD:EE:FF"))
+        assertFalse(exportedText.contains("11:22:33:44:55:66"))
+        assertFalse(exportedText.contains("M001"))
+
+        val waterObj = JSONObject(exportedText).getJSONObject("water")
+        assertEquals("fixture-student", waterObj.getString("studentId"))
+        assertEquals("fixture-school", waterObj.getString("schoolId"))
+        assertEquals("AABBCCDD", waterObj.getString("machineId"))
+        assertEquals("2栋504", waterObj.getString("room"))
+        assertFalse(waterObj.has("secret"))
+        assertFalse(waterObj.has("sid"))
+
+        val parsed = WaterSettings.read(waterObj)
+        assertFalse(parsed.hasPlatform)
+        val restored = mergePersonalWaterBackup(parsed, platform)
+        assertTrue(restored.configured)
+        assertEquals("private-platform-secret", restored.secret)
+        assertEquals("private-platform-sid", restored.sid)
+        assertEquals("fixture-student", restored.studentId)
+        assertEquals("AABBCCDD", restored.machineId)
+        assertEquals("2栋504", restored.room)
+        assertNull(restored.address)
+
+        // Incomplete room-only binding cannot be exported as a personal backup.
+        val roomOnly = platform.copy(studentId = "", schoolId = "fixture-school", machineId = "AABBCCDD", room = "2栋504")
+        assertTrue(roomOnly.bleRoomBound)
+        assertFalse(roomOnly.configured)
+        assertTrue(runCatching { exportPersonalWaterConfig(roomOnly) }.isFailure)
+
+        // Legacy access session is neither bleRoomBound nor exportable.
+        val accessSession = com.beamjason.xiaorichang.net.WaterAccessSession(
+            token = "A".repeat(43),
+            campusOwner = "owner",
+            expiresAt = System.currentTimeMillis() + 3_600_000L,
+            studentId = "fixture-student",
+            schoolId = "fixture-school",
+            bleName = "fixture-ble",
+            typeId = 1,
+            version = 1
+        )
+        val legacyAccess = WaterSettings(
+            bleName = "fixture-ble",
+            typeId = 1,
+            version = 1,
+            studentId = "fixture-student",
+            schoolId = "fixture-school",
+            machineId = "AABBCCDD",
+            access = accessSession
+        )
+        assertFalse(legacyAccess.bleRoomBound)
+        assertTrue(runCatching { exportPersonalWaterConfig(legacyAccess) }.isFailure)
     }
 }

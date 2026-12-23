@@ -28,8 +28,8 @@ internal fun CampusUiState.warmShowerAction(): WarmShowerAction {
         if (cloudWater.status == CloudWaterStatus.BUSY) return WarmShowerAction.FINISH
         return WarmShowerAction.START
     }
-    if (!water.configured) return if (campus.configured) WarmShowerAction.SET_UP else WarmShowerAction.SIGN_IN
-    if (!campus.configured && !allowsDebtShower && !unresolvedWater) return WarmShowerAction.SIGN_IN
+    if (!water.configured && !water.bleRoomBound) return if (campus.configured) WarmShowerAction.SET_UP else WarmShowerAction.SIGN_IN
+    if (!campus.configured && (!water.configured || (!allowsDebtShower && !unresolvedWater))) return WarmShowerAction.SIGN_IN
     val session = waterSession
     return when {
         session == null || session.stage == ShowerStage.SETTLED -> WarmShowerAction.START

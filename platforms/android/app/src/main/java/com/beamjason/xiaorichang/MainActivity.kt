@@ -380,13 +380,15 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
             activity.startActivity(Intent.createChooser(send,"分享热水诊断"))
         } catch(_:Exception){vm.notice("诊断文件暂时无法分享，请稍后重试")}
     }}
+    var confirmExportWaterConfig by rememberSaveable { mutableStateOf(false) }
     val exportWaterConfigLauncher=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if(uri==null) return@rememberLauncherForActivityResult
         scope.launch {
             try {
                 val payload=vm.exportPersonalWaterConfigJson()
                 withContext(Dispatchers.IO) {
-                    activity.contentResolver.openOutputStream(uri)?.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                    (activity.contentResolver.openOutputStream(uri, "wt")
+                        ?: activity.contentResolver.openOutputStream(uri))?.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
                         ?: error("无法写入目标文件")
                 }
                 vm.notice("个人热水配置已保存，请妥善保管切勿外传")
@@ -396,9 +398,13 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
         }
     }
     fun exportWaterConfig() {
-        val w=vm.state.value.water
-        if(!w.configured || w.access!=null) vm.notice("尚未保存完整个人热水身份，请先在余额正常时读取并保存宿舍")
-        else exportWaterConfigLauncher.launch("waterconfig.json")
+        val s=vm.state.value
+        val w=s.water
+        when {
+            s.storageIssue || s.transactionBusy -> vm.notice("当前状态暂不可导出，请稍后重试")
+            !w.configured || w.access!=null -> vm.notice("尚未保存完整个人热水身份，请先在余额正常时读取并保存宿舍")
+            else -> confirmExportWaterConfig=true
+        }
     }
     fun exportPassive() {scope.launch {
         try {
@@ -944,6 +950,23 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
                 )
                 if (outcome.syncNow) syncTimetable()
             }
+        )
+    }
+    if (confirmExportWaterConfig) {
+        AlertDialog(
+            onDismissRequest = { confirmExportWaterConfig = false },
+            title = { Text("导出个人热水配置备份？") },
+            text = { Text("备份文件包含你的个人热水身份与宿舍水控编号（不含平台密钥），请仅保存在本机私密目录，切勿分享给他人或上传云端。") },
+            confirmButton = {
+                TextButton(
+                    enabled = !state.storageIssue && !state.transactionBusy && state.water.configured && state.water.access == null,
+                    onClick = {
+                        confirmExportWaterConfig = false
+                        exportWaterConfigLauncher.launch("waterconfig.json")
+                    }
+                ) { Text("继续导出") }
+            },
+            dismissButton = { TextButton(onClick = { confirmExportWaterConfig = false }) { Text("取消") } }
         )
     }
     if (showDormPrompt && page.isEmpty() && timetableTab && !state.water.anyWaterConfigured && !state.storageIssue && !state.transactionBusy) {

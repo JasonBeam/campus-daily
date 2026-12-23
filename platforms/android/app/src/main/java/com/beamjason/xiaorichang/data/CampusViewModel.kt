@@ -465,9 +465,8 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         saveSettings(current.campus,next);_state.update{it.copy(water=next,dormSetup=DormSetup(),waterInspection=null)}
     }
     fun exportPersonalWaterConfigJson():String {
-        val w=_state.value.water
-        require(w.configured && w.access==null) { "尚未保存完整个人热水身份，请先在余额正常时读取并保存宿舍" }
-        return JSONObject().put("water",w.copy(address=null,access=null).json()).toString(2)
+        transactionAllowed()
+        return exportPersonalWaterConfig(_state.value.water)
     }
 
     fun importConfig(text:String,platformOnly:Boolean=false) = action("import") {
@@ -475,11 +474,11 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         check(!_state.value.cloudWater.statusUnconfirmed) { "请先核对当前水表状态" }
         check(_state.value.cloudWater.status?.isUsing != true) { "当前水表正在出水，请先停水后再切换" }
         val w=if(platformOnly) {
-            check(!_state.value.water.configured){"当前已绑定热水，请使用原有配置"}
+            check(!_state.value.water.configured && !_state.value.water.bleRoomBound){"当前已绑定热水，请使用原有配置"}
             parseWaterPlatformImport(text)
         } else {
             val root=JSONObject(text); val raw=root.optJSONObject("water") ?: root.optJSONObject("platform") ?: root
-            WaterSettings.read(raw)
+            mergePersonalWaterBackup(WaterSettings.read(raw), bundledPlatform ?: _state.value.water)
         }
         require(w.hasPlatform) { "请选择热水接入文件或本人 waterconfig 文件" }
         require(w.secret.length<=256 && w.sid.length<=128 && w.bleName.length<=64)
@@ -491,14 +490,15 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         val safe=w.copy(
             address=null,
             serverMac=null,
+            room=w.room.trim().take(64).filterNot(Char::isISOControl),
             cloudGateway=if(platformOnly || validCloudCode.isBlank()) "" else validCloudGw,
             cloudDeviceCode=if(platformOnly) "" else validCloudCode,
             cloudDeviceName=if(platformOnly || validCloudCode.isBlank()) "" else w.cloudDeviceName.trim().take(64).filterNot(Char::isISOControl)
         )
-        if(safe.machineId.isNotBlank()) safe.profile().validate()
+        if(safe.machineId.isNotBlank() || safe.studentId.isNotBlank()) safe.profile().validate()
         saveSettings(_state.value.campus,safe)
         clearCloudShowerClock()
-        _state.update { it.copy(water=safe,dormSetup=DormSetup(),waterInspection=null,cloudWater=CloudWaterUiState(),message="热水配置已导入，可继续选择自己的宿舍") }
+        _state.update { it.copy(water=safe,dormSetup=DormSetup(),waterInspection=null,cloudWater=CloudWaterUiState(),message=if(safe.configured) "个人热水配置已导入" else "热水配置已导入，可继续选择自己的宿舍") }
     }
     fun loadDorm() = action("dorm") {
         require(_state.value.campus.configured) { "请先登录学校账号" }
@@ -511,7 +511,11 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
             withAutoRenew(s.campus) { campusApi.readDormIdentity(it,s.water.platform()) }
         } catch(_:CampusServiceRejectedException) {
             skippedIdentityCheck=true
-            s.campus to DormIdentity(s.water.studentId, CampusClient.DEFAULT_WATER_SCHOOL_ID)
+            val currentCampus=_state.value.campus.takeIf { it.sameAccountAs(s.campus) } ?: s.campus
+            val fallbackSchool=s.water.schoolId.takeIf {
+                s.water.studentId.isNotBlank() && it.matches(Regex("[A-Za-z0-9.-]{1,64}"))
+            } ?: CampusClient.DEFAULT_WATER_SCHOOL_ID
+            currentCampus to DormIdentity(s.water.studentId, fallbackSchool)
         }
         val root=campusApi.dormOptions(identity.schoolId,false,s.water.platform())
         var draft=autoSingleDorm(s,DormSetup(identity=identity,levels=listOf(root)))
@@ -529,7 +533,8 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
             }
         }
         check((_state.value.campus.sameDormSession(usedCampus) || _state.value.campus.sameAccountAs(usedCampus)) && _state.value.water==s.water) { "学校账号或宿舍已变化，请重新读取" }
-        _state.update { it.copy(dormSetup=draft,message=if(skippedIdentityCheck) "已跳过余额限制读取宿舍列表，实际开水前会自动补全身份" else it.message) }
+        val skipNotice=if(identity.studentId.isBlank()) "已跳过余额限制读取宿舍列表，实际开水前会自动补全身份" else "已跳过余额限制读取宿舍列表，将沿用当前热水身份"
+        _state.update { it.copy(dormSetup=draft,message=if(skippedIdentityCheck) skipNotice else it.message) }
         require(root.isNotEmpty()) { "学校未返回宿舍列表，请稍后重试" }
     }
     private var powerMatch:Job?=null
@@ -893,7 +898,7 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         transactionAllowed()
         val before=_state.value;val water=before.water
         check(before.busy.none{it in setOf("water","order","payment","cancel")} && !before.unresolvedWater) { "请先完成或核对当前热水会话" }
-        require(water.configured) { "请先选择宿舍和水控" }
+        require(water.configured || water.bleRoomBound) { "请先选择宿舍和水控" }
         _state.update{it.copy(waterInspection="正在查找并核对水控编号…")}
         try {
             val verified=transport.connectVerified(water.bleName,water.machineId,water.address,water.serverMac)
@@ -927,12 +932,18 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         var w=_state.value.water; require(w.configured || w.bleRoomBound) { "请先选择宿舍和水控" }
         check(w.access==null){"请登录学校账号并重新匹配宿舍，更新热水连接"}
         if(!finish && !w.configured && w.bleRoomBound) {
-            val (used,identity)=withAutoRenew(_state.value.campus) { campusApi.readDormIdentity(it,w.platform()) }
+            val startedCampus=_state.value.campus
+            require(startedCampus.configured) { "请先登录学校账号" }
+            val (used,identity)=withAutoRenew(startedCampus) { campusApi.readDormIdentity(it,w.platform()) }
+            transactionAllowed()
+            val live=_state.value
+            check((live.campus.sameDormSession(used) || live.campus.sameAccountAs(used)) && live.water==w) { "学校账号或宿舍已变化，请重试" }
+            require(w.schoolId.isBlank() || identity.schoolId==w.schoolId) { "当前账号所属校区与已保存宿舍不一致，请重新选择宿舍" }
             val completed=w.copy(studentId=identity.studentId,schoolId=identity.schoolId)
             completed.profile().validate()
-            saveSettings(used,completed)
+            saveSettings(live.campus,completed)
             w=completed
-            _state.update { it.copy(water=completed,campus=used) }
+            _state.update { it.copy(water=completed) }
         }
         check(w.configured) { "请先补全学校热水身份后再操作" }
         if(!finish && !_state.value.allowsDebtShower)verifyShowerBalance(_state.value.campus)

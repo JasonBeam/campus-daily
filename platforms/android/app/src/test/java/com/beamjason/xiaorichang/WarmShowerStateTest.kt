@@ -76,4 +76,35 @@ class WarmShowerStateTest {
         assertEquals("01:04", warmShowerElapsed(1_000, 65_000))
         assertEquals("1:01:04", warmShowerElapsed(1_000, 3_665_000))
     }
+
+    @Test
+    fun bleRoomBoundAllowsWarmStartWhenSignedInAndRequiresSignInOtherwise() {
+        val roomOnly = WaterSettings(
+            secret = "fixture-secret",
+            sid = "fixture-sid",
+            studentId = "",
+            schoolId = "fixture-school",
+            machineId = "AABBCCDD",
+            bleName = "fixture-ble",
+            typeId = 1,
+            version = 1,
+            room = "2栋504"
+        )
+        assertTrue(roomOnly.bleRoomBound)
+        assertFalse(roomOnly.configured)
+        assertTrue(roomOnly.anyWaterConfigured)
+
+        val signedIn = CampusUiState(campus = campus, water = roomOnly)
+        assertEquals(WarmShowerAction.START, signedIn.warmShowerAction())
+        assertTrue(signedIn.canStartShowerFromHome())
+
+        // Even with allowsDebtShower enabled, lazy identity completion still requires campus login.
+        val signedOutDebt = CampusUiState(campus = CampusConfig(), water = roomOnly, allowsDebtShower = true)
+        assertEquals(WarmShowerAction.SIGN_IN, signedOutDebt.warmShowerAction())
+        assertFalse(signedOutDebt.canStartShowerFromHome())
+
+        val fullyConfigured = roomOnly.copy(studentId = "fixture-student")
+        val signedOutConfiguredDebt = CampusUiState(campus = CampusConfig(), water = fullyConfigured, allowsDebtShower = true)
+        assertEquals(WarmShowerAction.START, signedOutConfiguredDebt.warmShowerAction())
+    }
 }

@@ -378,7 +378,7 @@ fun WaterScreen(
         Column(Modifier.widthIn(max=560.dp).fillMaxWidth().align(Alignment.CenterHorizontally).padding(horizontal=20.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(10.dp),horizontalAlignment=Alignment.CenterHorizontally) {
             s.waterError?.let { Hint(it, error=true) }
             val bleReady = s.water.configured || s.water.bleRoomBound
-        ActionButton(if(!bleReady)"配置宿舍与水控" else if(finish)"结束并结算" else if(start)"开始洗澡" else "开始下一次洗澡",enabled=!s.storageIssue && !s.transactionBusy,busy="water" in s.busy,aligned=true) {if(!bleReady)navigate("dorm") else operate(finish)}
+            ActionButton(if(!bleReady)"配置宿舍与水控" else if(finish)"结束并结算" else if(start)"开始洗澡" else "开始下一次洗澡",enabled=!s.storageIssue && !s.transactionBusy,busy="water" in s.busy,aligned=true) {if(!bleReady)navigate("dorm") else operate(finish)}
             Hint(if(finish)"结算完成前，请留在水控附近。" else "授权后，按水控上的出水键。")
         }
     }
@@ -824,8 +824,8 @@ fun AdvancedSettingsScreen(s:CampusUiState,padding:PaddingValues,navigate:(Strin
         NativeText("手动配置",style=MaterialTheme.typography.titleMedium)
         FormRow("重新登录学校账号",action={navigate("login")},blue=true)
         FormRow("导入内测热水配置",action={navigate("import")},blue=true)
-        FormRow("导出个人热水配置备份",action=exportWaterConfig,blue=true,enabled=s.water.configured && s.water.access==null)
-        Hint("备份文件含个人热水身份，请仅保存在本机私密目录，切勿分享或上传；重装后可在上方导入恢复。")
+        FormRow("导出个人热水配置备份",action=exportWaterConfig,blue=true,enabled=!s.storageIssue && !s.transactionBusy && s.water.configured && s.water.access==null)
+        Hint("仅导出本人热水身份与宿舍水控绑定（不含平台密钥），请仅保存在本机私密目录切勿分享；重装后可在上方导入恢复。")
         FormRow("宿舍电表",action={navigate("powerSetup")},blue=true)
         Hint("通常使用账号与设备设置即可。有未确认交易时，请先核对官方记录，保留本机数据。")
     }
