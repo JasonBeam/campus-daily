@@ -380,6 +380,26 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
             activity.startActivity(Intent.createChooser(send,"分享热水诊断"))
         } catch(_:Exception){vm.notice("诊断文件暂时无法分享，请稍后重试")}
     }}
+    val exportWaterConfigLauncher=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if(uri==null) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                val payload=vm.exportPersonalWaterConfigJson()
+                withContext(Dispatchers.IO) {
+                    activity.contentResolver.openOutputStream(uri)?.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+                        ?: error("无法写入目标文件")
+                }
+                vm.notice("个人热水配置已保存，请妥善保管切勿外传")
+            } catch(e:Exception) {
+                vm.notice(message(e))
+            }
+        }
+    }
+    fun exportWaterConfig() {
+        val w=vm.state.value.water
+        if(!w.configured || w.access!=null) vm.notice("尚未保存完整个人热水身份，请先在余额正常时读取并保存宿舍")
+        else exportWaterConfigLauncher.launch("waterconfig.json")
+    }
     fun exportPassive() {scope.launch {
         try {
             val uri=withContext(Dispatchers.IO) {
@@ -757,7 +777,7 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
             }
             "reminders"->ReminderSettingsScreen(padding,remindersEnabled,::setLaundryReminders){runCatching{laundryReminders.test()}.onSuccess{vm.notice("已安排10秒测试提醒，请切到后台查看")}.onFailure{vm.notice(message(it))}}
             "updates"->UpdateSettingsScreen(padding,updateState,{updates.setEnabled(it)},{scope.launch{updates.check(true)}},::openUpdate,{activity.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://jasonbeam.github.io/campus-daily/")))},state.allowsDebtShower,state.debtShowerTurnOffUnstored,vm::unlockDebtShower,{vm.setAllowsDebtShower(it)},{downloadUpdate()},{val s=updates.state.value;val sha=s.packageSha256;val file=if(s.readyToInstall && sha!=null)apkInstaller.downloadedApk(s.latestCode,sha) else null;if(file!=null && sha!=null)installApk(PendingInstall(file,s.latestCode,sha)) else {updates.invalidateDownload("安装包已失效或被清理，请重新下载");apkInstaller.clearDownloads()}})
-            "advanced"->AdvancedSettingsScreen(state,padding,::navigate,glassEnabled,{enabled->glassEnabled=enabled;appearance.edit().putBoolean("glass",enabled).apply();mode=glassMode(activity,enabled)},::exportDiagnostics,{navigate("water");withBle("review")},::exportPassive)
+            "advanced"->AdvancedSettingsScreen(state,padding,::navigate,glassEnabled,{enabled->glassEnabled=enabled;appearance.edit().putBoolean("glass",enabled).apply();mode=glassMode(activity,enabled)},::exportDiagnostics,{navigate("water");withBle("review")},::exportPassive,::exportWaterConfig)
             "usage"->Page(padding){Group{NativeText("在日常页打开热水或洗衣机，使用已保存的配置。");Hint("更换宿舍、重新登录或添加机器，可进入账号与设备设置。")}}
             "recharge"->RechargeMenuScreen(padding){browser->
                 val target=if(browser)"https://wxmpurl.cn/I0xUgrvZt1g" else "weixin://dl/business/?t=I0xUgrvZt1g"

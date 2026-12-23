@@ -17,10 +17,11 @@ data class WaterSettings(
     val cloudDeviceName: String = ""
 ) {
     val hasPlatform get() = (access?.let{runCatching{it.validate()}.isSuccess} == true || secret.isNotBlank() && sid.isNotBlank()) && bleName.isNotBlank() && typeId >= 0 && version > 0
+    val bleRoomBound get() = hasPlatform && machineId.matches(Regex("[0-9A-Fa-f]{8}")) && schoolId.matches(Regex("[A-Za-z0-9.-]{1,64}"))
     val configured get() = runCatching { profile().validate() }.isSuccess
     val cloudGatewayEnum: CloudWaterGateway? get() = CloudWaterGateway.fromCode(cloudGateway)
     val isCloudWater get() = cloudGatewayEnum != null && cloudDeviceCode.isNotBlank()
-    val anyWaterConfigured get() = configured || isCloudWater
+    val anyWaterConfigured get() = configured || bleRoomBound || isCloudWater
     fun profile() = WaterProfile(secret, sid, studentId, schoolId, machineId.uppercase(), bleName, typeId, version,access=access)
     fun platform() = HotWaterProfile(secret, sid, bleName, typeId, version,access)
     fun json() = JSONObject().put("secret",secret).put("sid",sid).put("studentId",studentId).put("schoolId",schoolId)

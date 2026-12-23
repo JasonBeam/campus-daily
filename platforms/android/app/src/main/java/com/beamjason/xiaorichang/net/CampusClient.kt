@@ -317,7 +317,7 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
         val app = call("/ykt-mini/api/customer/getSignData",c,body) as? JSONObject ?: error("学校身份交接格式异常")
         val own = app.opt("appdata").let { if (it is String) JSONObject(it) else it as? JSONObject }
             ?: error("学校身份数据为空")
-        val fields = linkedMapOf("schoolid" to "20021")
+        val fields = linkedMapOf("schoolid" to DEFAULT_WATER_SCHOOL_ID)
         listOf("vsuppid","appid","userId","deptId","username","phone").forEach { k ->
             val value=own.optString(k); require(value.isNotBlank() && value.length <= 2048); fields[k]=value
         }
@@ -457,6 +457,7 @@ open class CampusClient(private val schoolReader:(suspend (String,JSONObject)->A
     private fun validate(p:HotWaterProfile) { require(p.secret.isNotBlank() && p.sid.isNotBlank() && p.bleName.isNotBlank() && p.typeId>=0 && p.version>0) }
 
     companion object {
+        const val DEFAULT_WATER_SCHOOL_ID = "20021"
         private val VALIDATING_PATHS = setOf(
             "/ykt-mini/api/customer/loginBySysId",
             "/ykt-mini/api/customer/getSysBindCustInfo",

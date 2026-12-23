@@ -205,7 +205,7 @@ fun HomeScreen(
                         CloudWaterStatus.DEVICE_BUSY -> "有人在用"
                         CloudWaterStatus.UNKNOWN, null -> "已绑定"
                     }
-                } else if(!s.water.configured) "待配置" else if(s.unresolvedWater) waterLabel(s) else "可连接"
+                } else if(!s.water.configured && !s.water.bleRoomBound) "待配置" else if(s.unresolvedWater) waterLabel(s) else "可连接"
                 val water:@Composable (Modifier)->Unit={m->ServiceFeature(m,"热水洗澡",waterDetail,waterStatus,CampusSymbols.Drop){navigate("water")}}
                 val laundry:@Composable (Modifier)->Unit={m->ServiceFeature(m,"洗衣机",s.washer?.let {"常用 · ${it.number}号"} ?: "登录与扫码绑定",s.washer?.label ?: "待配置",CampusSymbols.Washer){navigate("laundry")}}
                 if(maxWidth<302.dp || LocalDensity.current.fontScale>1.3f)Column(verticalArrangement=Arrangement.spacedBy(12.dp)){water(Modifier.fillMaxWidth());laundry(Modifier.fillMaxWidth())}
@@ -257,7 +257,7 @@ private fun ServiceFeature(modifier:Modifier,title:String,detail:String,status:S
 }
 
 fun waterLabel(s:CampusUiState):String = if(s.waterSession?.waitingForRelease==true)"等待水控释放" else if(s.waterSession?.stateReviewRequired==true)"本次待核对" else when(s.waterSession?.stage) {
-    null -> if(s.water.configured) "已就绪" else "先选择宿舍与水控"
+    null -> if(s.water.configured || s.water.bleRoomBound) "已就绪" else "先选择宿舍与水控"
     ShowerStage.ACTIVE -> "已授权 · 可用水"
     ShowerStage.SETTLED -> if(s.waterSession.manuallyClosed) "已手动结束" else "结算完成"
     ShowerStage.SETTLEMENT_PENDING -> "结算待核对"
@@ -340,7 +340,7 @@ fun WaterScreen(
                     last.payFen?.let {NativeText("¥${moneyFen(it)}",style=MaterialTheme.typography.bodyMedium)}
                 }
             }}
-            if(!s.water.configured) {
+            if(!s.water.configured && !s.water.bleRoomBound) {
                 TextButton({navigate("dorm")}) {NativeText("设置校园账号与宿舍（支持蓝牙或云端扫码水表）")}
             } else Group {
                 Row(Modifier.fillMaxWidth().heightIn(min=26.dp).clickable {expanded=!expanded},verticalAlignment=Alignment.CenterVertically) {NativeText("连接检查与设备信息",Modifier.weight(1f),style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.primary);Icon(if(expanded)Icons.Default.ExpandMore else CampusSymbols.ChevronForward,null,Modifier.size(16.dp),tint=MaterialTheme.colorScheme.onSurface)}
@@ -377,7 +377,8 @@ fun WaterScreen(
         }
         Column(Modifier.widthIn(max=560.dp).fillMaxWidth().align(Alignment.CenterHorizontally).padding(horizontal=20.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(10.dp),horizontalAlignment=Alignment.CenterHorizontally) {
             s.waterError?.let { Hint(it, error=true) }
-            ActionButton(if(!s.water.configured)"配置宿舍与水控" else if(finish)"结束并结算" else if(start)"开始洗澡" else "开始下一次洗澡",enabled=!s.storageIssue && !s.transactionBusy,busy="water" in s.busy,aligned=true) {if(!s.water.configured)navigate("dorm") else operate(finish)}
+            val bleReady = s.water.configured || s.water.bleRoomBound
+        ActionButton(if(!bleReady)"配置宿舍与水控" else if(finish)"结束并结算" else if(start)"开始洗澡" else "开始下一次洗澡",enabled=!s.storageIssue && !s.transactionBusy,busy="water" in s.busy,aligned=true) {if(!bleReady)navigate("dorm") else operate(finish)}
             Hint(if(finish)"结算完成前，请留在水控附近。" else "授权后，按水控上的出水键。")
         }
     }
@@ -811,7 +812,7 @@ fun UpdateSettingsScreen(padding:PaddingValues,s:UpdateState,onChange:(Boolean)-
 }
 
 @Composable
-fun AdvancedSettingsScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,glassEnabled:Boolean,onGlassChange:(Boolean)->Unit,exportDiagnostics:()->Unit,review:()->Unit,exportPassive:()->Unit) = Page(padding) {
+fun AdvancedSettingsScreen(s:CampusUiState,padding:PaddingValues,navigate:(String)->Unit,glassEnabled:Boolean,onGlassChange:(Boolean)->Unit,exportDiagnostics:()->Unit,review:()->Unit,exportPassive:()->Unit,exportWaterConfig:()->Unit={}) = Page(padding) {
     Group {
         NativeText("热水核对",style=MaterialTheme.typography.titleMedium)
         FormRow("只读检查本次水控状态",action=review,blue=true,enabled=!s.storageIssue && !s.transactionBusy && s.waterSession?.stage in setOf(ShowerStage.ACTIVE,ShowerStage.AUTHORIZATION_WRITE_PENDING))
@@ -823,6 +824,8 @@ fun AdvancedSettingsScreen(s:CampusUiState,padding:PaddingValues,navigate:(Strin
         NativeText("手动配置",style=MaterialTheme.typography.titleMedium)
         FormRow("重新登录学校账号",action={navigate("login")},blue=true)
         FormRow("导入内测热水配置",action={navigate("import")},blue=true)
+        FormRow("导出个人热水配置备份",action=exportWaterConfig,blue=true,enabled=s.water.configured && s.water.access==null)
+        Hint("备份文件含个人热水身份，请仅保存在本机私密目录，切勿分享或上传；重装后可在上方导入恢复。")
         FormRow("宿舍电表",action={navigate("powerSetup")},blue=true)
         Hint("通常使用账号与设备设置即可。有未确认交易时，请先核对官方记录，保留本机数据。")
     }
@@ -910,12 +913,12 @@ fun DormSetupContent(
     var expandedLevel by rememberSaveable { mutableIntStateOf(-1) }
     var showManualDorm by rememberSaveable {mutableStateOf(false)}
     var showOtherRadios by rememberSaveable { mutableStateOf(false) }
-    var waterMode by rememberSaveable(s.water.isCloudWater, s.water.configured) {
+    var waterMode by rememberSaveable(s.water.isCloudWater, s.water.configured, s.water.bleRoomBound) {
         mutableStateOf(
             when {
                 cloudWaterActions == null -> "ble"
                 s.water.isCloudWater -> "cloud"
-                s.water.configured -> "ble"
+                s.water.configured || s.water.bleRoomBound -> "ble"
                 else -> null
             }
         )
@@ -941,7 +944,7 @@ fun DormSetupContent(
                 "蓝牙水控",
                 "匹配宿舍房间并核对机身编号，靠近打开蓝牙出水",
                 Icons.Default.Bluetooth,
-                s.water.configured
+                s.water.configured || s.water.bleRoomBound
             ) {
                 waterMode="ble"
             }

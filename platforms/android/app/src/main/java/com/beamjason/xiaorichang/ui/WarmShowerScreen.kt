@@ -355,7 +355,7 @@ private fun WarmWaterControls(
         if (stage in setOf(ShowerStage.ACTIVE, ShowerStage.AUTHORIZATION_WRITE_PENDING, ShowerStage.CLOSE_WRITE_PENDING)) {
             WarmWaterLink("只读检查本次水控状态", enabled, reviewBle)
         }
-        if (state.water.configured) {
+        if (state.water.configured || state.water.bleRoomBound) {
             WarmWaterLink("扫描并核对本宿舍水控", enabled && !state.unresolvedWater, inspectBle)
             NativeText("水控编号 ${state.water.machineId}", fontSize = 13.sp, color = muted)
             state.waterInspection?.let { NativeText(it, fontSize = 13.sp, color = muted) }
