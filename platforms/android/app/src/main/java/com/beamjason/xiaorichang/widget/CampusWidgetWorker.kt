@@ -14,6 +14,7 @@ import com.beamjason.xiaorichang.data.BalanceCache
 import com.beamjason.xiaorichang.data.RenewOutcome
 import com.beamjason.xiaorichang.data.SchoolSessionRenewer
 import com.beamjason.xiaorichang.data.SecureCredentialStore
+import com.beamjason.xiaorichang.data.TimetableCalendar
 import com.beamjason.xiaorichang.data.WaterSettings
 import com.beamjason.xiaorichang.data.json
 import com.beamjason.xiaorichang.data.readCampus
@@ -96,6 +97,7 @@ class CampusWidgetWorker(
                 // Keep cached values on transient network errors, mark stale so footer hints refresh
                 CampusWidgetReader.markSyncFailed(applicationContext, true)
             } finally {
+                runCatching { TimetableCalendar.refresh(applicationContext) }
                 CampusAppWidgetProvider.requestUpdate(applicationContext)
             }
             return Result.success()

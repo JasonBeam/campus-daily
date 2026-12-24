@@ -547,7 +547,16 @@ data class CardDay(
     val totalText: String? get() = totalFen?.let { "花了 ¥${formatFenYuan(it)}" }
 }
 
+data class CardDaySpend(val day: String, val amountFen: Int)
+
 object CardDays {
+    fun yesterdaySpend(history: CardHistory, nowMillis: Long): CardDaySpend? {
+        val day = SchoolCalendar.dayString(SchoolCalendar.addDays(nowMillis, -1))
+        if (day > SchoolCalendar.dayString(history.todayMillis) || !history.isComplete(day)) return null
+        val (totalFen, _) = spending(day, history.records) ?: return null
+        return CardDaySpend(day, totalFen)
+    }
+
     fun groups(history: CardHistory, nowMillis: Long): List<CardDay> {
         val records = history.records
         val dated = records.mapIndexedNotNull { idx, r ->

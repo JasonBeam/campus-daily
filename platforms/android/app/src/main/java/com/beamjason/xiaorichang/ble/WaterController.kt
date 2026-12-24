@@ -20,15 +20,17 @@ enum class ShowerStage { AUTHORIZATION_PENDING, AUTHORIZATION_ISSUED, AUTHORIZAT
     CLOSE_WRITE_PENDING, SETTLEMENT_PENDING, SETTLED }
 data class ShowerSession(val stage:ShowerStage,val machineId:String,val peripheralAddress:String,
                          val authorizationId:String?=null,val consumption:String?=null,val payFen:Long?=null,val endedAt:Long?=null,
-                         val stateReviewRequired:Boolean=false,val startedAt:Long=System.currentTimeMillis(),val waitingForRelease:Boolean=false) {
+                         val stateReviewRequired:Boolean=false,val startedAt:Long=System.currentTimeMillis(),val waitingForRelease:Boolean=false,
+                         val manuallyClosed:Boolean=false) {
     fun json()=JSONObject().put("stage",stage.name).put("machineId",machineId).put("peripheralAddress",peripheralAddress)
         .put("authorizationId",authorizationId).put("consumption",consumption).put("payFen",payFen).put("endedAt",endedAt)
         .put("stateReviewRequired",stateReviewRequired)
-        .put("startedAt",startedAt).put("waitingForRelease",waitingForRelease)
+        .put("startedAt",startedAt).put("waitingForRelease",waitingForRelease).put("manuallyClosed",manuallyClosed)
     companion object {
         fun read(j:JSONObject)=ShowerSession(ShowerStage.valueOf(j.getString("stage")),j.getString("machineId"),j.getString("peripheralAddress"),
             j.optString("authorizationId").takeUnless{it.isBlank() || it=="null"},j.optString("consumption").takeUnless{it.isBlank() || it=="null"},
-            (j.opt("payFen") as? Number)?.toLong(),(j.opt("endedAt") as? Number)?.toLong(),j.optBoolean("stateReviewRequired",false),j.optLong("startedAt",0),j.optBoolean("waitingForRelease",false))
+            (j.opt("payFen") as? Number)?.toLong(),(j.opt("endedAt") as? Number)?.toLong(),j.optBoolean("stateReviewRequired",false),j.optLong("startedAt",0),j.optBoolean("waitingForRelease",false),
+            j.optBoolean("manuallyClosed",false))
     }
 }
 
@@ -75,7 +77,7 @@ class WaterController internal constructor(private val transport:WaterTransport,
     private val mutex=Mutex()
     @Volatile var session:ShowerSession?=runCatching{store.load()}.getOrNull(); private set
     @Volatile var blocked:Boolean=runCatching{store.load()}.isFailure; private set
-    var archivedSessions:List<ShowerSession> = runCatching{store.loadArchive()}.getOrElse{blocked=true;emptyList()};private set
+    @Volatile var archivedSessions:List<ShowerSession> = runCatching{store.loadArchive()}.getOrElse{blocked=true;emptyList()};private set
 
     private fun persist(s:ShowerSession) { session=s; try { store.save(s) } catch(t:Throwable) { blocked=true; throw IllegalStateException("操作记录无法安全保存，已阻止后续操作",t) }; diagnostics?.record(WaterDiagnostics.Event.SESSION_SAVED,s.stage) }
 
@@ -165,9 +167,116 @@ class WaterController internal constructor(private val transport:WaterTransport,
             check(WaterProtocol.identity(consumed)==old.machineId) { "结束数据中的水控编号不匹配" }
             current=current.copy(stage=ShowerStage.SETTLEMENT_PENDING,consumption=Base64.encodeToString(consumed,Base64.NO_WRAP)); persist(current)
             val receipt=provider.settle(profile,consumed)
-            current=current.copy(stage=ShowerStage.SETTLED,payFen=receipt.payFen,endedAt=System.currentTimeMillis()); persist(current)
+            current=current.copy(stage=ShowerStage.SETTLED,payFen=receipt.payFen,endedAt=System.currentTimeMillis(),manuallyClosed=false); persist(current)
             return@withLock receipt
         } catch(t:Throwable){diagnostics?.record(WaterDiagnostics.Event.FAILED,session?.stage);throw t}
           finally { transport.disconnect() }
+    }
+
+    /**
+     * Manual settlement for a session whose water meter closed on its own (or whose prior
+     * upload failed after reading consumption bytes). Never sends a close command to an active
+     * meter (`0xA5`) and never modifies existing `finish()` / `review()` invariants.
+     */
+    suspend fun manualSettle(profile:WaterProfile):WaterReceipt = mutex.withLock {
+        check(!blocked) { "操作记录不可读取，请勿重复结算" }
+        val old=session ?: error("没有待结算的热水记录")
+        check(old.stage!=ShowerStage.SETTLED) { "本次用水已结算完成" }
+        profile.validate(); check(old.machineId==profile.machineId.uppercase()) { "水控配置与本次会话不匹配" }
+        diagnostics?.record(WaterDiagnostics.Event.FINISH,old.stage)
+        val savedConsumption=old.consumption?.let { encoded ->
+            runCatching { decodeFrameBase64(encoded) }.getOrNull()
+        }
+        val frame=if(old.stage==ShowerStage.SETTLEMENT_PENDING && savedConsumption!=null) {
+            check(WaterProtocol.identity(savedConsumption)==old.machineId) { "已保存的消费数据与水控编号不匹配" }
+            savedConsumption
+        } else {
+            check(!old.waitingForRelease) { "原授权已不在设备上，请勿用当前水控数据手动结算，请核对校园卡记录" }
+            check(old.stage in setOf(ShowerStage.ACTIVE,ShowerStage.AUTHORIZATION_WRITE_PENDING,ShowerStage.CLOSE_WRITE_PENDING)) {
+                "当前记录无法向水控读取消费数据，如确认已停水请手动结束本次记录"
+            }
+            try {
+                transport.connect(profile.bleName,old.peripheralAddress)
+                val reply=transport.exchange(byteArrayOf(0xAA.toByte()))
+                diagnostics?.record(WaterDiagnostics.Event.STATE_REPLY,old.stage,reply)
+                if(reply.contentEquals(byteArrayOf(0xA5.toByte()))) {
+                    error("水控当前仍在使用中，未发送手动结算；如确认是本人用水请先确认水表状态后再结算")
+                }
+                check(WaterProtocol.identity(reply)==old.machineId) { "水控编号不匹配，已停止结算" }
+                currentCoroutineContext().ensureActive()
+                val pending=old.copy(stage=ShowerStage.SETTLEMENT_PENDING,consumption=encodeFrameBase64(reply))
+                persist(pending)
+                reply
+            } catch(t:Throwable) {
+                diagnostics?.record(WaterDiagnostics.Event.FAILED,session?.stage)
+                throw t
+            } finally {
+                transport.disconnect()
+            }
+        }
+        try {
+            val receipt=provider.settle(profile,frame)
+            val current=session ?: old
+            persist(current.copy(stage=ShowerStage.SETTLED,payFen=receipt.payFen,endedAt=System.currentTimeMillis(),stateReviewRequired=false,waitingForRelease=false,manuallyClosed=false))
+            return@withLock receipt
+        } catch(t:Throwable) {
+            diagnostics?.record(WaterDiagnostics.Event.FAILED,session?.stage)
+            throw t
+        }
+    }
+
+    /** Archives an unresolved session after user confirms the meter has stopped, clearing the lock. */
+    suspend fun markManuallyClosed():Boolean = mutex.withLock {
+        check(!blocked) { "操作记录不可读取" }
+        val old=session ?: return@withLock false
+        if(old.stage==ShowerStage.SETTLED) return@withLock false
+        check(!(old.stage==ShowerStage.ACTIVE && !old.stateReviewRequired && !old.waitingForRelease)) {
+            "当前正在正常用水，请点「结束并结算」"
+        }
+        try {
+            store.archive(old)
+        } catch(t:Throwable) {
+            blocked=true
+            throw IllegalStateException("上一笔用水记录未能安全保留",t)
+        }
+        if(old !in archivedSessions) archivedSessions=archivedSessions+old
+        persist(old.copy(stage=ShowerStage.SETTLED,payFen=null,endedAt=System.currentTimeMillis(),stateReviewRequired=false,waitingForRelease=false,manuallyClosed=true))
+        true
+    }
+
+    internal companion object {
+        private const val B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        internal fun encodeFrameBase64(bytes: ByteArray): String = buildString {
+            var i = 0
+            while (i < bytes.size) {
+                val b0 = bytes[i].toInt() and 0xFF
+                val b1 = if (i + 1 < bytes.size) bytes[i + 1].toInt() and 0xFF else 0
+                val b2 = if (i + 2 < bytes.size) bytes[i + 2].toInt() and 0xFF else 0
+                append(B64[b0 shr 2])
+                append(B64[((b0 and 3) shl 4) or (b1 shr 4)])
+                append(if (i + 1 < bytes.size) B64[((b1 and 15) shl 2) or (b2 shr 6)] else '=')
+                append(if (i + 2 < bytes.size) B64[b2 and 63] else '=')
+                i += 3
+            }
+        }
+        internal fun decodeFrameBase64(raw: String): ByteArray {
+            val clean = raw.filter { !it.isWhitespace() }
+            require(clean.isNotEmpty() && clean.length % 4 == 0)
+            val out = ArrayList<Byte>(clean.length * 3 / 4)
+            var i = 0
+            while (i < clean.length) {
+                val c0 = B64.indexOf(clean[i]); val c1 = B64.indexOf(clean[i + 1])
+                if (clean[i + 2] == '=') require(clean[i + 3] == '=')
+                if (clean[i + 2] == '=' || clean[i + 3] == '=') require(i + 4 == clean.length)
+                val c2 = if (clean[i + 2] == '=') -1 else B64.indexOf(clean[i + 2])
+                val c3 = if (clean[i + 3] == '=') -1 else B64.indexOf(clean[i + 3])
+                require(c0 >= 0 && c1 >= 0 && (c2 >= 0 || clean[i + 2] == '=') && (c3 >= 0 || clean[i + 3] == '='))
+                out.add(((c0 shl 2) or (c1 shr 4)).toByte())
+                if (c2 >= 0) out.add((((c1 and 15) shl 4) or (c2 shr 2)).toByte())
+                if (c3 >= 0) out.add((((c2 and 3) shl 6) or c3).toByte())
+                i += 4
+            }
+            return out.toByteArray()
+        }
     }
 }
