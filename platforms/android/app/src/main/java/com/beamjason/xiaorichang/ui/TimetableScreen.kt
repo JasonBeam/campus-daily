@@ -232,7 +232,7 @@ fun TimetableScreen(
         TimetableAurora(if (showWeek) null else focus?.let(coursePalette)?.accent, Modifier.matchParentSize())
         Column(Modifier.fillMaxSize().padding(topPadding).consumeWindowInsets(topPadding)) {
             Row(Modifier.fillMaxWidth().height(56.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("GClass 课刻", Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurface,
+                Text(if (showWeek) "周课表" else "课表", Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurface,
                     fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
                 IconButton(onClick = onSync, modifier = Modifier.testTag("timetable-sync")) { Icon(Icons.Filled.Refresh, "刷新课表") }
                 IconButton(onClick = onSettings) { Icon(Icons.Filled.Tune, "课表设置") }
