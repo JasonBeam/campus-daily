@@ -1281,18 +1281,46 @@ fun PowerSetupScreen(
 }
 
 @Composable
-fun LaundryLoginScreen(s:CampusUiState,padding:PaddingValues,vm:CampusViewModel) = Page(padding) {
+fun LaundryLoginScreen(s:CampusUiState,padding:PaddingValues,vm:CampusViewModel,onSuccess:()->Unit={}) = Page(padding) {
     // Do not put phone numbers or one-time codes in savedInstanceState.
     var phone by remember { mutableStateOf("") }; var code by remember { mutableStateOf("") }
     var cooldown by rememberSaveable { mutableLongStateOf(0L) }; var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val loginBusy = "laundryLogin" in s.busy
+    val smsBusy = "sms" in s.busy
+    val tokens = LocalCampusTokens.current
     LaunchedEffect(cooldown) { while(System.currentTimeMillis()<cooldown) { delay(1000); now=System.currentTimeMillis() } }
     Group {
         NativeText(if(s.account!=null) "U净已登录" else "登录 U净",style=MaterialTheme.typography.titleLarge)
         Hint("使用你本人的手机号和短信验证码，登录后即可保存多台常用洗衣机。")
-        OutlinedTextField(phone,{phone=it.filter(Char::isDigit).take(11)},label={NativeText("手机号")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Phone),singleLine=true,modifier=Modifier.fillMaxWidth())
-        OutlinedTextField(code,{code=it.filter(Char::isDigit).take(8)},label={NativeText("短信验证码")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.NumberPassword),singleLine=true,modifier=Modifier.fillMaxWidth())
-        OutlinedButton({vm.sendCode(phone);cooldown=System.currentTimeMillis()+60_000;now=System.currentTimeMillis()},enabled=phone.length==11 && now>=cooldown && "sms" !in s.busy && !s.unresolvedLaundry,modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { NativeText(if(now<cooldown) "${((cooldown-now)/1000).coerceAtLeast(1)} 秒后重试" else "获取验证码") }
-        ActionButton("登录并保存",enabled=phone.length==11 && code.length in 4..8 && !s.unresolvedLaundry,busy="laundryLogin" in s.busy) { vm.loginLaundry(phone,code); code="" }
+        OutlinedTextField(phone,{phone=it.filter(Char::isDigit).take(11)},label={NativeText("手机号")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Phone),singleLine=true,enabled=!loginBusy,modifier=Modifier.fillMaxWidth())
+        OutlinedTextField(code,{code=it.filter(Char::isDigit).take(8)},label={NativeText("短信验证码")},keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.NumberPassword),singleLine=true,enabled=!loginBusy,modifier=Modifier.fillMaxWidth())
+        OutlinedButton(
+            onClick={
+                vm.sendCode(phone) {
+                    cooldown=System.currentTimeMillis()+60_000
+                    now=System.currentTimeMillis()
+                }
+            },
+            enabled=phone.length==11 && now>=cooldown && !smsBusy && !loginBusy && !s.unresolvedLaundry,
+            modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)
+        ) {
+            NativeText(if(smsBusy) "发送中…" else if(now<cooldown) "${((cooldown-now)/1000).coerceAtLeast(1)} 秒后重试" else "获取验证码")
+        }
+        if(s.laundrySmsSent) Hint("验证码已发送，请查看短信。")
+        s.laundryLoginError?.let {
+            NativeText(it,style=MaterialTheme.typography.bodySmall,color=tokens.notice)
+        }
+        ActionButton(
+            text=if(loginBusy) "正在验证…" else "登录并保存",
+            enabled=phone.length==11 && code.length in 4..8 && !loginBusy && !s.transactionBusy && !s.unresolvedLaundry,
+            busy=loginBusy
+        ) {
+            val submittedCode = code
+            vm.loginLaundry(phone,submittedCode) {
+                code=""
+                onSuccess()
+            }
+        }
     }
     if(s.unresolvedLaundry) Hint("当前有待处理洗衣订单，请完成或核对后再重新登录。",true)
     Hint("若官方要求额外验证，请先在 U净完成本人认证。")

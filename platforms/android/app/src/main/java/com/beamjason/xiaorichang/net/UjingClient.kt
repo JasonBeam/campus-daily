@@ -15,7 +15,7 @@ data class UjingAccount(val id: String, val businessUserId: String, val token: S
                         val clientId: String, val userAgent: String) {
     fun headers() = mapOf("Authorization" to "Bearer $token", "x-app-code" to "BI",
         "x-app-version" to "2.4.18", "x-mobile-id" to clientId,
-        "x-mobile-brand" to "android", "User-Agent" to userAgent)
+        "x-mobile-brand" to "android", "User-Agent" to userAgent, "Accept" to "application/json")
 }
 
 data class WasherProgram(val id: Int, val name: String, val minutes: Int, val priceFen: Int)
@@ -32,25 +32,29 @@ class UjingClient(private val userAgent: String = "CampusDaily/0.2.0 (Android ${
     suspend fun sendCode(mobile: String) = withContext(Dispatchers.IO) {
         require(mobile.matches(Regex("1[0-9]{10}"))) { "请输入正确的 11 位手机号" }
         val query = Uri.Builder().appendQueryParameter("mobile", mobile).appendQueryParameter("type", "1").build().encodedQuery
-        val root = request("/api/v1/captcha?$query", "GET", null, loginHeaders())
-        require(root.optInt("code", -1) == 0) { "U净未接受验证码请求，请稍后重试" }
+        request(
+            "/api/v1/captcha?$query",
+            "GET",
+            null,
+            loginHeaders(),
+            isLogin = true,
+            defaultError = "U净未接受验证码请求，请稍后重试"
+        )
     }
 
     suspend fun login(mobile: String, code: String): UjingAccount = withContext(Dispatchers.IO) {
         require(mobile.matches(Regex("1[0-9]{10}"))) { "请输入正确的 11 位手机号" }
         require(code.matches(Regex("[0-9]{4,8}"))) { "请输入收到的验证码" }
         val body = JSONObject().put("mobile", mobile).put("captcha", code).toString().toByteArray()
-        val root = request("/api/v1/login", "POST", body, loginHeaders())
-        require(root.optInt("code", -1) == 0) { "U净未接受登录，请核对验证码" }
-        val data = root.optJSONObject("data") ?: error("U净登录响应无效")
-        require(!data.optBoolean("isTempToken", true)) { "U净要求额外验证，请先在官方客户端完成验证" }
-        val token = data.optString("token")
-        val id = data.optString("id")
-        val business = data.optString("userId")
-        require(token.length in 21..4096 && id.matches(Regex("[0-9]{1,32}")) && business.matches(Regex("[0-9]{1,32}")))
-        val claims = jwtClaims(token)
-        require(claims.optString("appUserId") == id) { "U净账号标识不匹配" }
-        UjingAccount(id, business, token, clientId, userAgent)
+        val root = request(
+            "/api/v1/login",
+            "POST",
+            body,
+            loginHeaders(),
+            isLogin = true,
+            defaultError = "U净未接受登录，请核对验证码"
+        )
+        parseUjingLoginAccount(root.optJSONObject("data"), clientId, userAgent, ::jwtClaims)
     }
 
     suspend fun discoverAndRead(account: UjingAccount, qr: String): WasherSnapshot = withContext(Dispatchers.IO) {
@@ -114,9 +118,17 @@ class UjingClient(private val userAgent: String = "CampusDaily/0.2.0 (Android ${
     }
 
     private fun loginHeaders() = mapOf("x-app-code" to "ZI", "x-app-version" to "2.4.18",
-        "x-mobile-id" to clientId, "x-mobile-brand" to "android", "User-Agent" to userAgent)
+        "x-mobile-id" to clientId, "x-mobile-brand" to "android", "User-Agent" to userAgent,
+        "Accept" to "application/json")
 
-    private fun request(path: String, method: String, body: ByteArray?, headers: Map<String, String>): JSONObject {
+    private fun request(
+        path: String,
+        method: String,
+        body: ByteArray?,
+        headers: Map<String, String>,
+        isLogin: Boolean = false,
+        defaultError: String = "U净返回未确认结果"
+    ): JSONObject {
         require(path.startsWith("/api/v1/") && !path.startsWith("//"))
         require(headers.values.all { it.length<=8192 && it.none(Char::isISOControl) })
         val route=path.substringBefore('?')
@@ -136,8 +148,7 @@ class UjingClient(private val userAgent: String = "CampusDaily/0.2.0 (Android ${
             require(status == 200) { if (status == 401 || status == 403) "U净登录已失效" else "U净暂时无法连接 ($status)" }
             val bytes = connection.inputStream.use { it.readLimited(1_048_576) }
             val root = JSONObject(bytes.toString(Charsets.UTF_8))
-            require(root.optInt("code", -1) == 0) { "U净返回未确认结果" }
-            return root
+            return validateUjingEnvelope(root, isLogin = isLogin, defaultError = defaultError)
         } finally { connection.disconnect() }
     }
 
@@ -159,6 +170,65 @@ class UjingClient(private val userAgent: String = "CampusDaily/0.2.0 (Android ${
         require(decoded.size <= 8192)
         return JSONObject(decoded.toString(Charsets.UTF_8))
     }
+}
+
+internal fun validateUjingEnvelope(
+    root: JSONObject,
+    isLogin: Boolean = false,
+    defaultError: String = "U净返回未确认结果"
+): JSONObject {
+    val code = when (val raw = root.opt("code")) {
+        is Number -> raw.toInt()
+        is String -> raw.trim().toIntOrNull() ?: -1
+        else -> -1
+    }
+    if (code == 0) return root
+    if (code == 401 || code == 403) error("U净登录已失效，请重新登录")
+    val serverMessage = root.jsonText("message").trim()
+        .ifBlank { root.jsonText("msg").trim() }
+    if (isLogin && isUjingChallengeMessage(serverMessage)) {
+        error("先在 U净 App 里验证一下，验证完再回来")
+    }
+    val safeMessage = serverMessage.takeIf {
+        it.isNotBlank() &&
+            it.length <= 120 &&
+            it.none(Char::isISOControl) &&
+            !it.contains("http", ignoreCase = true) &&
+            !it.contains("token", ignoreCase = true)
+    }
+    error(safeMessage ?: defaultError)
+}
+
+internal fun isUjingChallengeMessage(message: String): Boolean {
+    if (message.isBlank()) return false
+    val lower = message.lowercase()
+    return listOf("滑块", "人机", "风控", "challenge", "captcha required").any { it in lower }
+}
+
+internal fun parseUjingLoginAccount(
+    data: JSONObject?,
+    clientId: String,
+    userAgent: String,
+    decodeJwt: (String) -> JSONObject
+): UjingAccount {
+    val obj = data ?: error("U净登录响应无效")
+    require(obj.has("isTempToken") && obj.opt("isTempToken") is Boolean) { "U净登录响应无效" }
+    require(!obj.getBoolean("isTempToken")) { "先在 U净 App 里验证一下，验证完再回来" }
+    val token = obj.jsonText("token").trim()
+    val id = obj.jsonText("id").trim()
+    val business = obj.jsonText("userId").trim()
+    require(
+        token.length in 21..4096 &&
+            token.none { it.isWhitespace() || it.isISOControl() } &&
+            id.matches(Regex("[0-9]{1,32}")) &&
+            business.matches(Regex("[0-9]{1,32}"))
+    ) { "U净登录响应无效" }
+    val claims = runCatching { decodeJwt(token) }.getOrNull()
+    val claimId = claims?.jsonText("appUserId")?.trim().orEmpty()
+    if (claimId.isNotEmpty()) {
+        require(claimId == id) { "U净账号标识不匹配" }
+    }
+    return UjingAccount(id, business, token, clientId, userAgent)
 }
 
 /** Avoid InputStream.readNBytes(), which is unavailable on older Android releases. */

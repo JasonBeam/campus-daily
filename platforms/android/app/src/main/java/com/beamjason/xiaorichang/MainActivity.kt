@@ -636,6 +636,7 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
     LaunchedEffect(state.message) {state.message?.let {snackbar.showSnackbar(it);vm.notice(null)}}
     fun closePage() {
         if (page == "login" || page == "timetableLogin") vm.clearLoginError()
+        if (page == "laundryLogin") vm.clearLaundryLoginState()
         page = when (page) {
             "scanner" -> "laundry"
             "waterScanner" -> waterScanReturn
@@ -859,7 +860,7 @@ private fun CampusApp(activity:ComponentActivity,themeStore:ThemeStore,vm:Campus
                 onRefreshBle={ withBle("refreshPower") }
             )
             "washerSetup"->WasherSetupScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder),::navigate,::scan,::pickWasherPhoto)
-            "laundryLogin"->LaundryLoginScreen(state,padding,vm)
+            "laundryLogin"->LaundryLoginScreen(state,padding,vm,onSuccess={ if(page=="laundryLogin") page="laundry" })
             "laundry"->LaundryScreen(state,padding,LaundryActions(vm::selectWasher,vm::scanWasher,{vm.refreshWasher()},vm::createOrder,{vm.refreshOrder()},vm::cancelOrder,::payOrder,vm::createImmediateOrder,if(ujingAppInstalled)::openUjingAppForPayment else null),::navigate,::scan,::pickWasherPhoto)
             "login", "timetableLogin"->SchoolLoginScreen(
                 s=state,

@@ -131,11 +131,37 @@ internal object TimetableParser {
                 )
             }
         }.distinct()
+        val semester = report.optNonNullString("semester")
+        val startMonday = firstMonday(report, now)
+        val adjusted = applySemesterAdjustments(parsed, semester, startMonday)
         return TimetableSnapshot(
-            report.optNonNullString("semester"), firstMonday(report, now),
-            maxOf(report.optInt("totalWeeks").coerceIn(0, 35), parsed.maxOfOrNull { it.weeks.last() } ?: 0, 1), now,
-            parsed.sortedWith(compareBy(TimetableCourse::day, TimetableCourse::firstPeriod, TimetableCourse::name)), unscheduled
+            semester, startMonday,
+            maxOf(report.optInt("totalWeeks").coerceIn(0, 35), adjusted.maxOfOrNull { it.weeks.last() } ?: 0, 1), now,
+            adjusted.sortedWith(compareBy(TimetableCourse::day, TimetableCourse::firstPeriod, TimetableCourse::name)), unscheduled
         )
+    }
+
+    /** 2026-2027学年第一学期第 19 周周一至周三按第 5 周周一至周三调课补排（教务课表未同步第 19 周）。 */
+    private fun applySemesterAdjustments(
+        courses: List<TimetableCourse>,
+        semester: String,
+        firstMonday: Long?
+    ): List<TimetableCourse> {
+        val term1Start = SchoolCalendar.dateMillis(2026, 8, 31)
+        val is2026Term1 = semester.contains("2026-2027学年第一学期") || firstMonday == term1Start
+        if (!is2026Term1 || courses.isEmpty()) return courses
+        val existingWeek19 = courses
+            .filter { 19 in it.weeks }
+            .mapTo(mutableSetOf()) { listOf(it.name, it.day, it.firstPeriod, it.lastPeriod) }
+        return courses.map { course ->
+            val key = listOf(course.name, course.day, course.firstPeriod, course.lastPeriod)
+            if (course.day in 1..3 && 5 in course.weeks && 19 !in course.weeks && key !in existingWeek19) {
+                existingWeek19 += key
+                course.copy(weeks = (course.weeks + 19).sorted())
+            } else {
+                course
+            }
+        }
     }
 
     private fun parseBlock(block: JSONObject): TimetableCourse? {

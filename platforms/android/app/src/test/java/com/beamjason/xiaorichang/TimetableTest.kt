@@ -85,4 +85,25 @@ class TimetableTest {
             .put("summary", JSONArray())
         assertNull(TimetableParser.read(badBlock, monday))
     }
+
+    @Test fun mapsWeek5MonToWedToWeek19For2026Term1WithoutDuplicating() {
+        val monW5 = JSONObject().put("name", "英语").put("day", 1).put("details", "教师A 1-5,7[5-6] 教室1")
+        val tueW5 = JSONObject().put("name", "数据库").put("day", 2).put("details", "教师B 1,5,17[5-6] 教室2")
+        val thuW5 = JSONObject().put("name", "周四课").put("day", 4).put("details", "教师C 1,5[3-4] 教室3")
+        val monNoW5 = JSONObject().put("name", "无五周").put("day", 1).put("details", "教师D 1-4,7[1-2] 教室4")
+        val report = JSONObject()
+            .put("semester", "2026-2027学年第一学期")
+            .put("currentWeek", 17)
+            .put("mondayMonth", 12)
+            .put("mondayDay", 21)
+            .put("totalWeeks", 20)
+            .put("blocks", JSONArray(listOf(monW5, tueW5, thuW5, monNoW5)))
+            .put("summary", JSONArray())
+        val snapshot = requireNotNull(TimetableParser.read(report, monday))
+
+        assertEquals(listOf(1, 2, 3, 4, 5, 7, 19), snapshot.courses.first { it.name == "英语" }.weeks)
+        assertEquals(listOf(1, 5, 17, 19), snapshot.courses.first { it.name == "数据库" }.weeks)
+        assertEquals(listOf(1, 5), snapshot.courses.first { it.name == "周四课" }.weeks)
+        assertEquals(listOf(1, 2, 3, 4, 7), snapshot.courses.first { it.name == "无五周" }.weeks)
+    }
 }

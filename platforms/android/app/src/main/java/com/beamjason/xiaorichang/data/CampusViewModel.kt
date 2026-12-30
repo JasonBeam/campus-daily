@@ -61,6 +61,7 @@ data class CampusUiState(val campus:CampusConfig=CampusConfig(),val water:WaterS
     val matchingPower:Boolean=false,val powerChoices:List<CampusPowerCandidate> = emptyList(),val powerMatchIssue:String?=null,
     val waterInspection:String?=null,val pendingWaterHistory:Int=0,val allowsDebtShower:Boolean=false,val debtShowerTurnOffUnstored:Boolean=false,
     val schoolAccount:SchoolAccount?=null,val loginError:String?=null,val loginBlock:SchoolLoginBlock?=null,val loginClearPasswordTick:Int=0,
+    val laundryLoginError:String?=null,val laundrySmsSent:Boolean=false,
     val cardRecords:CardRecordsUiState=CardRecordsUiState(),
     val cloudWater:CloudWaterUiState=CloudWaterUiState(),
     val accountSwitchNonce:Int=0) {
@@ -1316,11 +1317,35 @@ class CampusViewModel @JvmOverloads constructor(application:Application,
         _state.update { it.copy(water=nextWater,cloudWater=CloudWaterUiState(),message="已清除云端水表绑定，可重新选择热水类型") }
         onCleared()
     }
-    fun sendCode(phone:String) = action("sms") { laundryApi.sendCode(phone); notice("验证码已发送，请查看本人短信") }
-    fun loginLaundry(phone:String,code:String) = action("laundryLogin") {
-        transactionAllowed(); val s=_state.value; check(!s.transactionBusy && !s.unresolvedLaundry) { "请先完成或核对当前洗衣订单" }
-        val a=laundryApi.login(phone,code); write("ujing.account",a.json())
-        _state.update { it.copy(account=a,washer=null,washerError=null,message="U净登录成功，可扫描洗衣机") }
+    fun clearLaundryLoginState() {
+        _state.update { it.copy(laundryLoginError=null,laundrySmsSent=false) }
+    }
+    fun sendCode(phone:String,onSent:()->Unit={}) = action("sms") {
+        _state.update { it.copy(laundryLoginError=null,laundrySmsSent=false) }
+        try {
+            laundryApi.sendCode(phone)
+            _state.update { it.copy(laundrySmsSent=true,laundryLoginError=null,message="验证码已发送，请查看本人短信") }
+            onSent()
+        } catch(e:Exception) {
+            if(e is CancellationException && e !is TimeoutCancellationException) throw e
+            val err = if(e is TimeoutCancellationException) "操作超时，请检查网络后重试" else message(e)
+            _state.update { it.copy(laundryLoginError=err) }
+            throw e
+        }
+    }
+    fun loginLaundry(phone:String,code:String,onSuccess:()->Unit={}) = action("laundryLogin") {
+        _state.update { it.copy(laundryLoginError=null) }
+        try {
+            transactionAllowed(); val s=_state.value; check(!s.transactionBusy && !s.unresolvedLaundry) { "请先完成或核对当前洗衣订单" }
+            val a=laundryApi.login(phone,code); write("ujing.account",a.json())
+            _state.update { it.copy(account=a,washer=null,washerError=null,laundryLoginError=null,laundrySmsSent=false,message="U净登录成功，可扫描洗衣机") }
+            onSuccess()
+        } catch(e:Exception) {
+            if(e is CancellationException && e !is TimeoutCancellationException) throw e
+            val err = if(e is TimeoutCancellationException) "操作超时，请检查网络后重试" else message(e)
+            _state.update { it.copy(laundryLoginError=err) }
+            throw e
+        }
     }
     fun selectedWasher()=_state.value.washers.firstOrNull { it.id==_state.value.selectedWasher }
     fun selectWasher(w:SavedWasher) = action("selectWasher") {

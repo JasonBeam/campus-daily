@@ -8,6 +8,24 @@
         try { return doc?.getElementById(id)?.contentDocument; }
         catch (_) { return null; }
     };
+    const options = control => [...(control?.options || [])].filter(option => option.value.trim() !== '' && !option.disabled);
+    const selectOption = (control, value) => {
+        if (!control) return;
+        const target = String(value ?? '');
+        const list = Array.from(control.options || []);
+        let matched = -1;
+        for (let i = 0; i < list.length; i++) {
+            const ok = list[i].value === target || list[i].value.trim() === target.trim();
+            list[i].selected = ok;
+            if (ok && matched < 0) matched = i;
+        }
+        if (matched >= 0) {
+            control.selectedIndex = matched;
+            control.value = list[matched].value;
+        } else {
+            control.value = target;
+        }
+    };
     const examPath = /\/student\/ksap\.ksapb\.html$/;
     if (!examPath.test(location.pathname) && !location.pathname.endsWith('/frame/homes.action')) return result({ stage: 'loading' });
     if (!document.body || state.running) return result(status);
@@ -22,10 +40,13 @@
             state.loadedAt = Date.now();
         }
         try { exam = state.frame.contentDocument; } catch (_) { exam = null; }
-        if (!exam?.getElementById('xnxq') && Date.now() - state.loadedAt > 10_000) {
+        if (!options(exam?.getElementById('xnxq')).length && Date.now() - state.loadedAt > 10_000) {
             const desk = child(document, 'frmDesk');
-            const nested = [desk, child(desk, 'frame_1'), child(desk, 'frame_2')];
-            exam = nested.find(doc => doc?.getElementById('xnxq') && doc.getElementById('kslc'));
+            const deskFrames = Array.from(desk?.querySelectorAll('iframe') || [], frame => {
+                try { return frame.contentDocument; } catch (_) { return null; }
+            });
+            const nested = [desk, ...deskFrames];
+            exam = nested.find(doc => options(doc?.getElementById('xnxq')).length && doc?.getElementById('kslc'));
             if (!exam && !state.menu) {
                 const menu = document.querySelector('li[data-code="S204"], li[title="课程考试"]');
                 if (menu) { state.menu = true; menu.click(); }
@@ -40,26 +61,30 @@
     const term = exam?.getElementById('xnxq');
     const rotation = exam?.getElementById('kslc');
     const report = exam?.getElementById('frmReport');
-    if (!term?.options.length || !rotation || !report) return result(status);
+    // Wait for real non-empty semester options; ksap.ksapb.html starts with a blank <option value="">
+    // before getDropLists.action finishes populating terms.
+    if (!options(term).length || !rotation || !report) return result(status);
     const win = exam.defaultView;
     if (win.location.origin !== location.origin || !examPath.test(win.location.pathname)) return result(status);
     state.running = true;
 
-    const options = control => [...control.options].filter(option => option.value.trim() !== '' && !option.disabled);
     const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
     const rowText = row => Array.from(row.cells, content);
     const readReport = (doc, round) => {
         if (!doc?.body) return null;
         if (/没有检索到记录|未查询到考试安排|暂无考试安排/.test(content(doc.body))) return [];
-        for (const table of doc.querySelectorAll('table')) {
+        // Scan innermost tables first so an outer layout wrapper table never shadows the inner exam table.
+        const tables = Array.from(doc.querySelectorAll('table')).reverse();
+        for (const table of tables) {
             for (const [index, row] of Array.from(table.rows).entries()) {
                 const titles = rowText(row).map(title => title.replace(/\s+/g, ''));
-                const name = titles.findIndex(title => ['课程', '课程名称', '考试课程'].includes(title));
-                const time = titles.findIndex(title => title.includes('考试时间'));
+                if (titles.length < 3 || titles.length > 15) continue;
+                const name = titles.findIndex(title => title.length <= 20 && ['课程', '课程名称', '考试课程'].includes(title));
+                const time = titles.findIndex(title => title.length <= 20 && title.includes('考试时间'));
                 if (name < 0 || time < 0) continue;
-                const room = titles.findIndex(title => /地点|考场/.test(title));
-                const seat = titles.findIndex(title => title.includes('座位'));
-                return Array.from(table.rows).slice(index + 1).map(rowText).filter(cells => cells.length > Math.max(name, time) && cells[name])
+                const room = titles.findIndex(title => title.length <= 20 && /地点|考场/.test(title));
+                const seat = titles.findIndex(title => title.length <= 20 && title.includes('座位'));
+                return Array.from(table.rows).slice(index + 1).map(rowText).filter(cells => cells.length > Math.max(name, time) && cells[name] && cells[name] !== '课程')
                     .map(cells => ({ name: cells[name], time: cells[time], room: cells[room] || '', seat: cells[seat] || '', round }));
             }
         }
@@ -71,16 +96,24 @@
         const button = exam.getElementById('btnQry');
         if (button) {
             const displayed = await new Promise(resolve => {
+                let settled = false;
+                const finish = value => {
+                    if (settled) return;
+                    settled = true;
+                    report.removeEventListener('load', done);
+                    clearTimeout(timeout);
+                    resolve(value);
+                };
                 const done = () => {
                     const doc = child(exam, 'frmReport');
                     if (!doc?.URL.includes('ksap.ksapb_date.jsp')) return;
-                    report.removeEventListener('load', done);
-                    clearTimeout(timeout);
-                    resolve(readReport(doc, content(round)));
+                    setTimeout(() => finish(readReport(doc, content(round))), 100);
                 };
-                const timeout = setTimeout(() => { report.removeEventListener('load', done); resolve(null); }, 4_500);
+                const timeout = setTimeout(() => finish(null), 6_000);
                 report.addEventListener('load', done);
-                rotation.value = round.value;
+                if (term.value !== semester.value) selectOption(term, semester.value);
+                selectOption(rotation, round.value);
+                rotation.dispatchEvent(new win.Event('change', { bubbles: true }));
                 button.click();
             });
             if (displayed !== null) return displayed;
@@ -90,6 +123,13 @@
         const data = form ? new URLSearchParams(new win.FormData(form)) : new URLSearchParams();
         data.set('xnxq', semester.value);
         data.set('kslc', round.value);
+        const match = semester.value.trim().match(/^(\d{4})-?(\d+)$/);
+        if (match) {
+            if (!(data.get('xn') || '').trim()) data.set('xn', match[1]);
+            if (!(data.get('xq') || '').trim()) data.set('xq', match[2]);
+        }
+        if (!(data.get('menucode_current') || '').trim()) data.set('menucode_current', 'S20403');
+        if (content(semester) && !(data.get('title') || '').trim()) data.set('title', content(semester));
         const response = await win.fetch(endpoint, { method: 'POST', body: data, credentials: 'same-origin', redirect: 'error' });
         if (!response.ok) return null;
         const encoding = /utf-?8/i.test(response.headers.get('content-type') || '') ? 'utf-8' : 'gb18030';
@@ -102,12 +142,19 @@
         if (!current || !content(current)) throw new Error();
         if (term.value !== current.value || !options(rotation).length) {
             if (term.value !== current.value) rotation.replaceChildren();
-            term.value = current.value;
-            if (!term.onchange && typeof win.cGrade === 'function') win.cGrade();
-            else term.dispatchEvent(new win.Event('change', { bubbles: true }));
-            for (let wait = 0; wait < 20 && !options(rotation).length; wait++) await delay(150);
+            selectOption(term, current.value);
+            term.dispatchEvent(new win.Event('change', { bubbles: true }));
+            for (let wait = 0; wait < 40 && !options(rotation).length; wait++) {
+                if (wait === 10 && typeof win.cGrade === 'function') {
+                    try { win.cGrade(); } catch (_) {}
+                }
+                await delay(150);
+            }
         }
-        const rounds = options(rotation);
+        const rounds = options(rotation).sort((a, b) => {
+            const rank = option => content(option).includes('期末') ? 0 : content(option).includes('期中') ? 1 : 2;
+            return rank(a) - rank(b);
+        });
         if (!rounds.length && rotation.options.length === 0) throw new Error();
         const exams = [];
         for (const round of rounds) {
